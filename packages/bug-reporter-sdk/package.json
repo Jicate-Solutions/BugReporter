@@ -1,5 +1,5 @@
 {
-  "name": "@boobalan_jkkn/bug-reporter-sdk",
+  "name": "@jicate-solutions/bug-reporter-sdk",
   "version": "1.4.0",
   "description": "Bug reporting SDK with screenshot, file attachments, console logging, network trace, and leaderboard - Complete bug bounty platform for teams",
   "main": "./dist/index.js",
@@ -45,9 +45,9 @@
     "react-dom": "^18.0.0 || ^19.0.0"
   },
   "dependencies": {
-    "@boobalan_jkkn/shared": "file:../shared",
     "html2canvas": "^1.4.1",
-    "react-hot-toast": "^2.4.1"
+    "react-hot-toast": "^2.4.1",
+    "@boobalan_jkkn/shared": "^1.0.4"
   },
   "devDependencies": {
     "@types/react": "^19",
