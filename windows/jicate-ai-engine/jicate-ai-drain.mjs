@@ -70,9 +70,17 @@
 // per-job temp folder: the payload without links, plus the downloaded media
 // paths), and prints ONE JSON object. Exit 3 = bad input (no retry).
 //
+// TOOLS (spotted plan PR-C, 29 Nov 2026): a task may list tools (ai_tasks.tools).
+// Only TOOL_ALLOWLIST below may be turned on, and today that is WebSearch
+// alone; a job asking for any other tool is refused. With tools on, every
+// other built-in tool is also named in --disallowedTools, so WebFetch, Read,
+// Bash and the file tools stay off. UNPROVEN (unknown U2): WebSearch in
+// `claude -p` on the Max seat. Prove it with SELFTEST=websearch first.
+//
 // USAGE
 //   SELFTEST=1 node jicate-ai-drain.mjs  # one local "pong" through claude, no server
 //   SELFTEST=image node jicate-ai-drain.mjs  # one tiny red picture through claude (proves U1)
+//   SELFTEST=websearch node jicate-ai-drain.mjs  # one web search through claude (proves U2)
 //   ONESHOT=1 node jicate-ai-drain.mjs   # take at most one job, then exit
 //   node jicate-ai-drain.mjs             # forever loop (Task Scheduler)
 //   JICATE_AI_DRAIN_NO_MAIN=1            # import only (tests); nothing runs
@@ -133,7 +141,7 @@ let noEffortFlag = false;   // set once if this box's CLI rejects --effort
 let centralLabels = [];     // accounts whose key the Control Tower holds
 const keyCache = new Map(); // label -> { key, at } (memory only, 10 min)
 
-const SELFTEST   = process.env.SELFTEST === '1' || process.env.SELFTEST === 'image';
+const SELFTEST   = ['1', 'image', 'websearch'].includes(process.env.SELFTEST || '');
 const NO_MAIN    = process.env.JICATE_AI_DRAIN_NO_MAIN === '1';
 
 // Media by link (PR-A). Per item, and all images of one job together (base64
@@ -338,16 +346,41 @@ export function stdinFor(prompt, blocks) {
 // Claude refusing the picture input itself (U1 not available on this box).
 const IMAGE_REFUSED_RE = /image|input.?format|stream-json|content block|media.?type|invalid.*(message|input)/i;
 
+// ── per-task tools ───────────────────────────────────────────────────────────
+
+/** The only tools a job may turn on. Keep in step with ENGINE_TOOL_ALLOWLIST (lib/ai-engine/engine.ts). */
+export const TOOL_ALLOWLIST = new Set(['WebSearch']);
+/** Named off whenever a job has tools, so nothing but the allowed ones can run. */
+export const TOOLS_ALWAYS_OFF = [
+  'Bash', 'BashOutput', 'KillShell', 'Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'NotebookRead',
+  'Glob', 'Grep', 'LS', 'WebFetch', 'Task', 'Agent', 'TodoWrite',
+];
+
+/** The job's tools, checked against TOOL_ALLOWLIST. Any other tool fails the job (no retry). */
+export function toolsFor(job) {
+  if (job?.tools === undefined || job?.tools === null) return [];
+  if (!Array.isArray(job.tools)) throw new RunError('job tools must be a list');
+  const bad = job.tools.filter((t) => typeof t !== 'string' || !TOOL_ALLOWLIST.has(t));
+  if (bad.length) throw new RunError(`tool not allowed on this box: ${String(bad[0]).slice(0, 40)}`);
+  return [...new Set(job.tools)];
+}
+
 /** The command-line flags for one run. Pure, so the lockdown can be tested. */
-export function claudeArgs(job, { images = false, noEffort = false } = {}) {
+export function claudeArgs(job, { images = false, noEffort = false, tools = [] } = {}) {
   const args = [
     '-p', '--model', job.model, '--output-format', 'stream-json', '--verbose',
     '--restricted',              // ignore project/local settings and hooks
     '--strict-mcp-config',       // no MCP servers
     '--no-session-persistence',  // no transcript on disk
     '--disable-slash-commands',  // no skills
-    '--allowedTools', '',        // pure text: no files, no shell, no network
   ];
+  const on = tools.filter((t) => TOOL_ALLOWLIST.has(t));
+  if (on.length) {
+    // Only the allow-listed tools this task asked for; every other tool named off.
+    args.push('--allowedTools', on.join(','), '--disallowedTools', TOOLS_ALWAYS_OFF.join(','));
+  } else {
+    args.push('--allowedTools', '');   // pure text: no files, no shell, no network
+  }
   // Pictures arrive as one stream-json message on stdin. Still no tools: the
   // Read tool stays off, so a caption cannot make the model open files here.
   if (images) args.push('--input-format', 'stream-json');
@@ -474,7 +507,7 @@ async function runClaude(job, label = 'default', blocks = []) {
   mkdirSync(SANDBOX, { recursive: true });
   const env = await envFor(label);
   const images = blocks.length > 0;
-  const args = claudeArgs(job, { images, noEffort: noEffortFlag });
+  const args = claudeArgs(job, { images, noEffort: noEffortFlag, tools: toolsFor(job) });
   const timeout = Math.max(10_000, Number(job.timeout_ms) || 120_000);
   return new Promise((resolvePromise, reject) => {
     const child = execFile(
@@ -489,12 +522,16 @@ async function runClaude(job, label = 'default', blocks = []) {
         // weekly allowance used (older CLIs may not send it).
         let d = null;
         let rl = null;
+        const toolsUsed = [];
         for (const line of String(stdout).split(/\r?\n/)) {
           if (!line.startsWith('{')) continue;
           let o;
           try { o = JSON.parse(line); } catch { continue; }
           if (o.type === 'result') d = o;
           else if (o.type === 'rate_limit_event') rl = o.rate_limit_info;
+          else if (o.type === 'assistant' && Array.isArray(o.message?.content)) {
+            for (const c of o.message.content) if (c?.type === 'tool_use' && typeof c.name === 'string') toolsUsed.push(c.name);
+          }
         }
         const w = rl?.unifiedWindows;
         const limits = w ? {
@@ -546,7 +583,7 @@ async function runClaude(job, label = 'default', blocks = []) {
             { usage },
           ));
         }
-        resolvePromise({ answer: String(d.result ?? '').trim(), usage });
+        resolvePromise({ answer: String(d.result ?? '').trim(), usage, toolsUsed });
       },
     );
     child.stdin.end(stdinFor(job.prompt, blocks));
@@ -641,8 +678,9 @@ async function drainOnce() {
       blocks = imageBlocks(files);
       log(`media ${job.job_id}: ${files.length} item(s), ${files.reduce((n, f) => n + f.bytes, 0)} bytes`);
     }
-    const { answer, usage, label } = await runWithAccounts(job, account, blocks);
+    const { answer, usage, label, toolsUsed } = await runWithAccounts(job, account, blocks);
     if (!answer) throw new RunError('claude returned empty output', { retry: true });
+    if (toolsUsed?.length) log(`tools ${job.job_id}: ${toolsUsed.join(',')}`);
     const done = await post('/api/internal/ai-engine/complete', {
       job_id: job.job_id, answer,
       usage: { ...usage, account: label, duration_ms: Date.now() - started },
@@ -672,6 +710,18 @@ async function drainOnce() {
 const SELFTEST_PNG = 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR4nGO4IyJCEmIY1TCqYfhqAAACcQQQFwFJQgAAAABJRU5ErkJggg==';
 
 async function selftest() {
+  if (process.env.SELFTEST === 'websearch') {
+    // Proves WebSearch in -p on this box's Max seat, with every other tool off (unknown U2).
+    const started = Date.now();
+    const { answer, usage, toolsUsed } = await runClaude({
+      model: 'sonnet', timeout_ms: 180_000, tools: ['WebSearch'],
+      prompt: 'Use the web search tool (you must search, do not answer from memory) to find the official website of Anthropic. Reply with only its domain name.',
+    });
+    log(`SELFTEST websearch answer=${JSON.stringify(answer)} tools_used=${toolsUsed.join(',') || 'none'} model=${usage.model_id} in ${Date.now() - started}ms`);
+    // Passes only if the search tool really ran, not if the model answered from memory.
+    if (!toolsUsed.includes('WebSearch') || !answer.toLowerCase().includes('anthropic.com')) process.exit(2);
+    return;
+  }
   if (process.env.SELFTEST === 'image') {
     // Proves headless image input with every tool off (unknown U1).
     const started = Date.now();

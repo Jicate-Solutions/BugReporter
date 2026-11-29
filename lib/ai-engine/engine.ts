@@ -66,6 +66,22 @@ export interface ClaimedEngineJob {
   runner_kind: string;
   /** Script kinds only: the payload without media, written to the script's input file. */
   input?: Record<string, unknown>;
+  /** Claude kind only: allow-listed tools for this task (ai_tasks.tools). Omitted when none. */
+  tools?: string[];
+}
+
+/**
+ * Tools a task may be given (ai_tasks.tools), checked here AND on the box.
+ * Only web search for now (spotted.place_address); WebFetch, Read, Bash and
+ * every other tool stay off. UNPROVEN (U2): WebSearch in `claude -p` on Max.
+ */
+export const ENGINE_TOOL_ALLOWLIST = ['WebSearch'] as const;
+
+/** A task's tools, keeping only allow-listed ones (duplicates dropped). */
+export function allowedToolsFor(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const ok = new Set<string>(ENGINE_TOOL_ALLOWLIST);
+  return [...new Set(raw.filter((t): t is string => typeof t === 'string' && ok.has(t)))];
 }
 
 /** The kind every task had before runner_kind existed. */
@@ -221,12 +237,12 @@ export async function claimEngineJob(
   // that the hard way.
   if (!envelope?.job || !envelope.spec) return null;
   const { job, spec } = envelope;
-  // Effort (and since 29 Nov runner_kind) are read fresh here rather than in
+  // Effort (and since 29 Nov runner_kind and tools) are read fresh here rather than in
   // the claim SQL, so a column can be added without replacing that function.
   // select('*'): a column the database does not have yet reads as missing,
   // instead of failing the whole read.
   const { data: t } = await admin.from('ai_tasks').select('*').eq('job_type', job.job_type).maybeSingle();
-  const row = (t ?? null) as { effort?: string | null; runner_kind?: string | null } | null;
+  const row = (t ?? null) as { effort?: string | null; runner_kind?: string | null; tools?: unknown } | null;
   const kindRaw = spec.runner_kind ?? row?.runner_kind ?? CLAUDE_KIND;
   const runner_kind = typeof kindRaw === 'string' && RUNNER_KIND_RE.test(kindRaw) ? kindRaw : CLAUDE_KIND;
   // Only a check job the Control Tower itself queued may choose its account.
@@ -236,6 +252,7 @@ export async function claimEngineJob(
       ? pinLabel
       : null;
   const media = mediaOf(job.payload);
+  const tools = runner_kind === CLAUDE_KIND ? allowedToolsFor(row?.tools) : [];
   return {
     account_pin,
     effort: row?.effort ?? null,
@@ -248,7 +265,8 @@ export async function claimEngineJob(
     prompt: buildPrompt(spec, job.payload),
     ...(media.length ? { media } : {}),
     runner_kind,
-    ...(runner_kind !== CLAUDE_KIND ? { input: withoutMedia(job.payload) } : {})
+    ...(runner_kind !== CLAUDE_KIND ? { input: withoutMedia(job.payload) } : {}),
+    ...(tools.length ? { tools } : {})
   };
 }
 
