@@ -24,7 +24,9 @@
 //   node tower.mjs error [<attempt_id>] "<what went wrong>"
 //
 // A STOP file in this folder switches the desk off on this box: `next` then
-// hands out nothing.
+// hands out nothing. When the Tower switch is turned off (or the night window
+// ends) mid-round, any step command prints `status=switched_off` (or
+// `status=outside_hours`) and exits 3: the desk stops the round at once.
 //
 // TOWER_FIXER_NO_MAIN=1 imports this file without running it (tests).
 // ============================================================================
@@ -154,6 +156,18 @@ export function summarize(answer, roundFile) {
   return lines.join('\n');
 }
 
+/** Tower refusals that mean "stop the whole round now". */
+export const STOP_CODES = { SWITCHED_OFF: 'switched_off', OUTSIDE_HOURS: 'outside_hours' };
+
+/** The line the desk reads when the Tower says stop, or null for any other answer. */
+export function stopLine(json) {
+  const status = STOP_CODES[json?.error?.code];
+  if (!status) return null;
+  return `status=${status} ${String(json.error.message || '').slice(0, 200)} Stop this round now: reset the clone, send no more tower.mjs commands, next round in 60 minutes.`.trim();
+}
+
+class StopRound extends Error {}
+
 async function call(base, token, path, body) {
   const r = await fetch(`${base}${path}`, {
     method: 'POST',
@@ -165,6 +179,8 @@ async function call(base, token, path, body) {
   let json = null;
   try { json = JSON.parse(text); } catch { /* not JSON */ }
   if (!r.ok) {
+    const stop = stopLine(json);
+    if (stop) throw new StopRound(stop);
     const msg = json?.error?.message || text.slice(0, 200);
     throw new Error(`Tower said ${r.status}: ${msg}`);
   }
@@ -211,6 +227,10 @@ async function main() {
 
 if (process.env.TOWER_FIXER_NO_MAIN !== '1') {
   main().catch((e) => {
+    if (e instanceof StopRound) {
+      console.log(e.message);
+      process.exit(3);
+    }
     // Never the token: only the message, which never contains it.
     console.error(`tower.mjs: ${String(e?.message || e).slice(0, 400)}`);
     process.exit(1);
