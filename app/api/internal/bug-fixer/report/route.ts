@@ -12,6 +12,8 @@
  *
  * 200 { ok: true, status, deadline_at? }
  * 404 / 409 / 422 / 403 with { error: { code, message } }
+ * 409 SWITCHED_OFF / OUTSIDE_HOURS: the app was switched off (or the night
+ *     window ended) mid-round; every open bug of the round was closed. Stop.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -51,7 +53,15 @@ const bodySchema = z.discriminatedUnion('step', [
   })
 ]);
 
-const STATUS: Record<string, number> = { NOT_FOUND: 404, ALREADY_FINISHED: 409, BAD_STEP: 409, BAD_PR: 422, NOT_ALLOWED: 403 };
+const STATUS: Record<string, number> = {
+  NOT_FOUND: 404,
+  ALREADY_FINISHED: 409,
+  BAD_STEP: 409,
+  BAD_PR: 422,
+  NOT_ALLOWED: 403,
+  SWITCHED_OFF: 409,
+  OUTSIDE_HOURS: 409
+};
 
 export async function POST(request: NextRequest) {
   const admin = createAdminClient();

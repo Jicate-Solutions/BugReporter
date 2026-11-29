@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   BUG_FIXER_REPOS,
+  stopReason,
   branchOk,
   consoleText,
   inWindow,
@@ -27,10 +28,14 @@ type Row = Record<string, unknown>;
 function fakeDb(seed: Record<string, Row[]>) {
   const tables: Record<string, Row[]> = JSON.parse(JSON.stringify(seed));
   const writes: { table: string; op: string; row: Row }[] = [];
+  /** Like PostgREST: one read returns at most 1000 rows. */
+  const MAX_ROWS = 1000;
+  const reads: { table: string; rows: number }[] = [];
   const from = (table: string) => {
     const filters: ((r: Row) => boolean)[] = [];
-    let order: { c: string; asc: boolean } | null = null;
+    const orders: { c: string; asc: boolean }[] = [];
     let lim = Infinity;
+    let skip = 0;
     let patch: Row | null = null;
     const rows = () => (tables[table] ??= []);
     const run = () => {
@@ -40,11 +45,18 @@ function fakeDb(seed: Record<string, Row[]>) {
         writes.push({ table, op: 'update', row: patch });
         return { data: null, error: null };
       }
-      if (order) {
-        const o = order;
-        out = [...out].sort((a, b) => (String(a[o.c]) < String(b[o.c]) ? -1 : 1) * (o.asc ? 1 : -1));
+      if (orders.length) {
+        out = [...out].sort((a, b) => {
+          for (const o of orders) {
+            if (String(a[o.c]) === String(b[o.c])) continue;
+            return (String(a[o.c]) < String(b[o.c]) ? -1 : 1) * (o.asc ? 1 : -1);
+          }
+          return 0;
+        });
       }
-      return { data: out.slice(0, lim), error: null };
+      const page = out.slice(skip, skip + Math.min(lim, MAX_ROWS));
+      reads.push({ table, rows: page.length });
+      return { data: page, error: null };
     };
     const b: Record<string, unknown> = {
       select: () => b,
@@ -52,8 +64,9 @@ function fakeDb(seed: Record<string, Row[]>) {
       is: (c: string, v: unknown) => (filters.push((r) => (r[c] ?? null) === v), b),
       lt: (c: string, v: string) => (filters.push((r) => String(r[c]) < v), b),
       gte: (c: string, v: string) => (filters.push((r) => String(r[c]) >= v), b),
-      order: (c: string, o?: { ascending?: boolean }) => ((order = { c, asc: o?.ascending !== false }), b),
+      order: (c: string, o?: { ascending?: boolean }) => (orders.push({ c, asc: o?.ascending !== false }), b),
       limit: (n: number) => ((lim = n), b),
+      range: (a: number, z: number) => ((skip = a), (lim = z - a + 1), b),
       update: (p: Row) => ((patch = p), b),
       insert: async (r: Row | Row[]) => {
         for (const x of Array.isArray(r) ? r : [r]) {
@@ -70,7 +83,7 @@ function fakeDb(seed: Record<string, Row[]>) {
     };
     return b;
   };
-  return { admin: { from } as unknown as SupabaseClient, tables, writes };
+  return { admin: { from } as unknown as SupabaseClient, tables, writes, reads };
 }
 
 const APP_ID = 'app-1';
@@ -301,5 +314,115 @@ describe('reportStep', () => {
     expect(r).toMatchObject({ ok: true, status: 'noted' });
     expect(db.tables.bug_fixer_apps[0]).toMatchObject({ last_error: 'gh not signed in' });
     expect(await reportStep(db.admin, RUNNER, { step: 'error', app_slug: 'raagam-export', message: 'x' }, NIGHT)).toMatchObject({ ok: false });
+  });
+});
+
+describe('a switch-off stops a round already handed out', () => {
+  async function fixing() {
+    const out = await nextRound(db.admin, RUNNER, 'jkkn-pms', NIGHT);
+    if (out.status !== 'round') throw new Error('no round');
+    const b = out.bugs[0];
+    await reportStep(db.admin, RUNNER, { step: 'start', attempt_id: b.attempt_id }, NIGHT + 1000);
+    await reportStep(db.admin, RUNNER, { step: 'checked', attempt_id: b.attempt_id, still_real: true, note: 'x' }, NIGHT + 2000);
+    return out;
+  }
+
+  it('reads the switch and the window', () => {
+    expect(stopReason(appRow(), NIGHT)).toBeNull();
+    expect(stopReason(appRow({ enabled: false }), NIGHT)).toBe('switched_off');
+    expect(stopReason(appRow(), DAY)).toBe('outside_hours');
+  });
+
+  it('refuses the next step with SWITCHED_OFF and closes every open bug of the round, keeping a PR that was opened', async () => {
+    const out = await fixing();
+    db.tables.bug_fixer_apps[0].enabled = false;
+    const pr = 'https://github.com/Jicate-Solutions/jkkn-pms-frontend/pull/11';
+    const r = await reportStep(
+      db.admin, RUNNER,
+      { step: 'finished', attempt_id: out.bugs[0].attempt_id, outcome: 'pr_opened', pr_url: pr, branch: 'box-fix/a', note: 'n' },
+      NIGHT + 3000
+    );
+    expect(r).toMatchObject({ ok: false, code: 'SWITCHED_OFF' });
+    if (!r.ok) expect(r.message).toMatch(/switched off/i);
+    // All three bugs of the round are closed, none left open for a later round.
+    expect(db.tables.bug_fix_attempts.filter((a) => !a.finished_at)).toHaveLength(0);
+    for (const a of db.tables.bug_fix_attempts) expect(a).toMatchObject({ status: 'error', note: 'switched_off' });
+    expect(db.tables.bug_fix_attempts.find((a) => a.id === out.bugs[0].attempt_id)!.pr_url).toBe(pr);
+    const stopNotes = db.tables.bug_report_messages.filter((m) => /switched off in the Tower/.test(String(m.message_text)));
+    expect(stopNotes).toHaveLength(3);
+    for (const m of stopNotes) expect(m).toMatchObject({ is_internal: true, author_kind: 'system' });
+    expect(String(stopNotes.find((m) => m.bug_report_id === out.bugs[0].bug_id)!.message_text)).toContain(pr);
+    // Any further step for that round is refused, and bug status is never written.
+    expect(await reportStep(db.admin, RUNNER, { step: 'start', attempt_id: out.bugs[1].attempt_id }, NIGHT + 4000)).toMatchObject({
+      ok: false, code: 'ALREADY_FINISHED'
+    });
+    expect(db.writes.some((w) => w.table === 'bug_reports')).toBe(false);
+  });
+
+  it('a start, a check or an error step is refused the same way', async () => {
+    const out = await nextRound(db.admin, RUNNER, 'jkkn-pms', NIGHT);
+    if (out.status !== 'round') throw new Error('no round');
+    db.tables.bug_fixer_apps[0].enabled = false;
+    expect(await reportStep(db.admin, RUNNER, { step: 'start', attempt_id: out.bugs[0].attempt_id }, NIGHT + 1000)).toMatchObject({
+      ok: false, code: 'SWITCHED_OFF'
+    });
+    expect(db.tables.bug_fix_attempts.every((a) => a.finished_at)).toBe(true);
+  });
+
+  it('refuses with OUTSIDE_HOURS once the night window has ended', async () => {
+    const out = await fixing();
+    // Give the round a long cap, so it is the window, not the time cap, that stops it.
+    db.tables.bug_fix_attempts.forEach((a) => (a.deadline_at = new Date(NIGHT + 24 * 3_600_000).toISOString()));
+    const morning = Date.UTC(2026, 10, 30, 0, 40); // 06:10 IST on the 30th
+    const r = await reportStep(db.admin, RUNNER, { step: 'checked', attempt_id: out.bugs[0].attempt_id, still_real: true, note: 'x' }, morning);
+    expect(r).toMatchObject({ ok: false, code: 'OUTSIDE_HOURS' });
+    expect(db.tables.bug_fix_attempts.every((a) => a.status === 'error' && a.note === 'outside_hours')).toBe(true);
+  });
+
+  it('after switching back on, the next round starts clean (no round left open)', async () => {
+    const out = await nextRound(db.admin, RUNNER, 'jkkn-pms', NIGHT);
+    if (out.status !== 'round') throw new Error('no round');
+    db.tables.bug_fixer_apps[0].enabled = false;
+    await reportStep(db.admin, RUNNER, { step: 'start', attempt_id: out.bugs[0].attempt_id }, NIGHT + 1000);
+    db.tables.bug_fixer_apps[0].enabled = true;
+    const again = await nextRound(db.admin, RUNNER, 'jkkn-pms', NIGHT + 2000);
+    expect(again.status).toBe('round');
+    if (again.status === 'round') expect(again.bugs.map((b) => b.display_id)).toEqual(['BUG-1001']);
+  });
+});
+
+describe('tried bugs past the 1000-row read cap', () => {
+  it('reads every attempt page by page, so a bug tried long ago is never handed out again', async () => {
+    db.tables.bug_fixer_apps[0].max_per_night = 50;
+    // 2,500 old finished attempts, each on its own bug (all status "new" still).
+    db.tables.bug_reports = [];
+    for (let n = 0; n < 2500; n++) {
+      const id = `old-${String(n).padStart(5, '0')}`;
+      db.tables.bug_reports.push(bug(0, { id, display_id: `OLD-${n}`, created_at: `2026-01-01T00:00:${String(n % 60).padStart(2, '0')}Z` }));
+      db.tables.bug_fix_attempts.push({
+        id: `att-${String(n).padStart(5, '0')}`, bug_id: id, app_slug: 'jkkn-pms', round_id: 'r0', runner: RUNNER,
+        status: 'stale', picked_at: '2026-01-01T00:00:00Z', deadline_at: '2026-01-01T01:00:00Z', finished_at: '2026-01-01T00:30:00Z'
+      });
+    }
+    // One untried bug, OLDER than all of them.
+    db.tables.bug_reports.push(bug(1, { id: 'fresh', display_id: 'BUG-NEW', created_at: '2025-06-01T00:00:00Z' }));
+    const out = await nextRound(db.admin, RUNNER, 'jkkn-pms', NIGHT);
+    expect(out.status).toBe('round');
+    if (out.status === 'round') expect(out.bugs.map((b) => b.display_id)).toEqual(['BUG-NEW']);
+    // It really read past the cap: at least three pages of attempts.
+    expect(db.reads.filter((r) => r.table === 'bug_fix_attempts' && r.rows === 1000).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('says nothing_to_do when every new bug was tried, however many there are', async () => {
+    db.tables.bug_reports = [];
+    for (let n = 0; n < 1200; n++) {
+      const id = `old-${n}`;
+      db.tables.bug_reports.push(bug(0, { id, display_id: `OLD-${n}` }));
+      db.tables.bug_fix_attempts.push({
+        id: `att-${n}`, bug_id: id, app_slug: 'jkkn-pms', round_id: 'r0', runner: RUNNER, status: 'stale',
+        picked_at: '2026-01-01T00:00:00Z', deadline_at: '2026-01-01T01:00:00Z', finished_at: '2026-01-01T00:30:00Z'
+      });
+    }
+    expect((await nextRound(db.admin, RUNNER, 'jkkn-pms', NIGHT)).status).toBe('nothing_to_do');
   });
 });
