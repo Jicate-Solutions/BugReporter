@@ -302,9 +302,11 @@ describe('drain: download and pictures', () => {
     const text = drain.claudeArgs(job);
     expect(text).toEqual([
       '-p', '--model', 'sonnet', '--output-format', 'stream-json', '--verbose', '--restricted',
-      '--strict-mcp-config', '--no-session-persistence', '--disable-slash-commands', '--allowedTools', '',
+      '--strict-mcp-config', '--no-session-persistence', '--disable-slash-commands', '--tools', '', '--allowedTools', '',
       '--effort', 'high'
     ]);
+    // A CLI too old for --tools: the old flags, exactly.
+    expect(drain.claudeArgs(job, { noToolsFlag: true })).not.toContain('--tools');
     const pics = drain.claudeArgs(job, { images: true });
     expect(pics).toContain('--input-format');
     expect(pics[pics.indexOf('--allowedTools') + 1]).toBe('');

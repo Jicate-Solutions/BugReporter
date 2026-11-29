@@ -197,25 +197,12 @@ describe('drain: kinds and scripts', () => {
 const PY = 'python3';
 const hasPython = spawnSync(PY, ['--version']).status === 0;
 const SCRIPT_DIR = join(ROOT, 'windows', 'jicate-ai-engine');
-function py(code: string) {
-  const r = spawnSync(PY, ['-I', '-B', '-c', `import sys; sys.path.insert(0, ${JSON.stringify(SCRIPT_DIR)})\nimport transcribe as t\n${code}`], {
-    encoding: 'utf8'
-  });
-  return r;
-}
 
 describe.skipIf(!hasPython)('transcribe.py', () => {
-  it('cuts audio for Sarvam at segment boundaries, at most 25 s a piece', () => {
-    const r = py('print(t.chunk_spans([(0,10),(10,20),(20,28),(28,40),(41,90)], 90))');
+  it('routes every case right (Python unit tests with fake whisper and Sarvam)', () => {
+    const r = spawnSync(PY, ['-I', '-B', join(ROOT, 'tests', 'stt', 'test_transcribe.py')], { encoding: 'utf8' });
+    expect(r.stderr).toMatch(/\nOK\s*$/);
     expect(r.status).toBe(0);
-    expect(r.stdout.trim()).toBe('[(0.0, 20.0), (20.0, 40.0), (41.0, 66.0), (66.0, 90.0)]');
-  });
-
-  it('asks Sarvam only for unsure Tamil with a key present', () => {
-    const r = py(
-      'print([t.should_use_sarvam("ta",0.4,"k"), t.should_use_sarvam("ta",0.9,"k"), t.should_use_sarvam("en",0.1,"k"), t.should_use_sarvam("ta",0.1,"")])'
-    );
-    expect(r.stdout.trim()).toBe('[True, False, False, False]');
   });
 
   it('a job with no audio exits 3 (no retry) before loading whisper', () => {
@@ -223,7 +210,10 @@ describe.skipIf(!hasPython)('transcribe.py', () => {
     try {
       const input = join(dir, 'input.json');
       writeFileSync(input, JSON.stringify({ job_type: 'x', input: {}, media: [{ index: 0, kind: 'image', path: 'a' }] }));
-      const r = spawnSync(PY, ['-I', '-B', join(SCRIPT_DIR, 'transcribe.py'), input], { encoding: 'utf8' });
+      const r = spawnSync(PY, ['-I', '-B', join(SCRIPT_DIR, 'transcribe.py'), input], {
+        encoding: 'utf8',
+        env: { ...process.env, SARVAM_API_KEY: '', STT_ENV_FILE: join(dir, 'none.env') }
+      });
       expect(r.status).toBe(3);
       expect(r.stdout).toBe('');
       expect(r.stderr).toMatch(/no audio or video item/);
@@ -232,11 +222,22 @@ describe.skipIf(!hasPython)('transcribe.py', () => {
     }
   });
 
-  it('never prints or sends the key anywhere but the request header', () => {
+  it('a decode failure is exit 4, which the drain retries (not 3)', async () => {
+    expect(drain.SCRIPT_BAD_INPUT).toBe(3);
     const src = readFileSync(join(SCRIPT_DIR, 'transcribe.py'), 'utf8');
-    expect(src).toMatch(/os\.environ\.get\("SARVAM_API_KEY"/);
-    expect(src.match(/\bkey\b/g)?.length).toBeGreaterThan(0);
+    expect(src).toMatch(/EXIT_DECODE_RETRY = 4/);
+  });
+
+  it('the key only ever goes into the request header', () => {
+    const src = readFileSync(join(SCRIPT_DIR, 'transcribe.py'), 'utf8');
+    expect(src).toMatch(/environ\.get\("SARVAM_API_KEY"\)/);
     expect(src).not.toMatch(/print\([^)]*key/);
     expect(src).toMatch(/"api-subscription-key": key/);
+  });
+
+  it('the stt venv pins faster-whisper with a PyAV it can open audio with', () => {
+    const req = readFileSync(join(SCRIPT_DIR, 'stt-requirements.txt'), 'utf8');
+    expect(req).toMatch(/^faster-whisper==1\.2\.1$/m);
+    expect(req).toMatch(/^av==16\.0\.1$/m);
   });
 });

@@ -1,5 +1,5 @@
 -- 20261129_spotted_ai_tasks.sql
--- Four AI tasks for Maima's Spotted app (spottedmap.vercel.app) on the JICATE
+-- Four AI tasks for Maghimma's Spotted app (spottedmap.vercel.app) on the JICATE
 -- engine (spotted plan, Director approved 29 Nov 2026).
 --
 -- ALL FOUR GO IN SWITCHED OFF (enabled = false). Each is switched on by hand,
@@ -82,16 +82,18 @@ Reply with ONE JSON object and nothing else:
 
   -- 3 ────────────────────────────────────────────────────────────────────────
   -- runner_kind 'stt': not sent to a model. The drain runs transcribe.py
-  -- (faster-whisper on Box 2; Sarvam for unsure Tamil when its key is on the box).
+  -- (Sarvam first; faster-whisper on Box 2 for English and as the fallback).
   -- The instructions below are a record of the contract only.
   ('spotted.voiceover_text',
    'Spotted: reel voice-over to text',
    'Spotted only: turns a reel''s voice-over (one audio or video link, up to 90 s) into text. Runs on Box 2 (speech to text), not on Claude.',
    $$Speech to text, run by transcribe.py on a worker of kind "stt" (not by a model).
 Input: payload.media = exactly one item of kind audio or video (m4a, mp3 or mp4, at most 5 MB and 90 seconds);
-payload.lang_hint = "en", "ta" or "auto" (optional).
-Output: {"text":string,"language":string,"language_prob":number,"segments":[{"start":number,"end":number,"text":string}],
-"engine":"faster-whisper-<model>" or "sarvam"}. language_prob below 0.6 means the app should mark the text "unsure".$$,
+payload.language = "en", "ta" or "tanglish" (optional, from the app or the user).
+Route (Director, 29 Nov 2026): "en" = free faster-whisper small on Box 2, handed on to Sarvam when whisper hears
+another language or is unsure; anything else or nothing = Sarvam first, faster-whisper only if Sarvam is down.
+Output: {"text":string,"language":string|null,"language_prob":number|null,"segments":[{"start":number,"end":number,"text":string}],
+"engine":"sarvam"|"faster-whisper-small"|"faster-whisper-fallback","route_reason":string}.$$,
    'sonnet', 'json',
    false, false, 1, 4096, 600, NULL,
    '{}', 'stt', '{}'),

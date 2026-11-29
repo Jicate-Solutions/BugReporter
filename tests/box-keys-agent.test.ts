@@ -78,6 +78,22 @@ describe('boxKeyTarget (the agent\'s own allow-list)', () => {
     expect(agent.boxKeyTarget('DESKTOP-1LB1FCS', { ...entry, name: 'PATH' })).toBeNull();
     expect(agent.boxKeyTarget('DESKTOP-1LB1FCS', { ...entry, id: 'other' })).toBeNull();
   });
+
+  it('the Sarvam key goes only to Box 2\'s stt.env as SARVAM_API_KEY', () => {
+    const sarvam = { id: 'stt-sarvam-api-key', file: 'C:\\jicate-ai\\stt\\stt.env', name: 'SARVAM_API_KEY' };
+    expect(agent.boxKeyTarget('DESKTOP-1LB1FCS', sarvam)).toBeTruthy();
+    expect(agent.boxKeyTarget('Biometric', sarvam)).toBeNull();
+    expect(agent.boxKeyTarget('DESKTOP-1LB1FCS', { ...sarvam, file: 'C:\\jicate-ai\\build-worker\\build-worker.env' })).toBeNull();
+    expect(agent.boxKeyTarget('DESKTOP-1LB1FCS', { ...sarvam, name: 'BUILD_GITHUB_TOKEN' })).toBeNull();
+    // A Sarvam-shaped key fits one env line.
+    expect(agent.rewriteEnv('', 'SARVAM_API_KEY', 'sk_abcd1234_EFGH5678ijkl').text).toBe('SARVAM_API_KEY=sk_abcd1234_EFGH5678ijkl\r\n');
+  });
+
+  it('agent and Tower allow-lists stay in step', async () => {
+    const { BOX_KEY_TARGETS } = await import('@/lib/ai-engine/box-keys');
+    expect(agent.BOX_KEY_TARGETS.map((t: Record<string, string>) => [t.box, t.id, t.file, t.name]))
+      .toEqual(BOX_KEY_TARGETS.map((t) => [t.host, t.id, t.file, t.name]));
+  });
 });
 
 describe('deliverBoxKey', () => {

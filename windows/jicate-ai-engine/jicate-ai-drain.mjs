@@ -62,13 +62,15 @@
 // SCRIPT KINDS (spotted plan PR-B, 29 Nov 2026): a task whose runner_kind is
 // not 'claude' runs a named local script instead of Claude. The names live in
 // SCRIPT_KINDS below, never in the database: 'stt' runs transcribe.py
-// (faster-whisper; Sarvam for unsure Tamil when SARVAM_API_KEY is in this
-// box's environment) with the whisper venv's python. The worker tells the
+// (Sarvam speech-to-text first; faster-whisper small for clips the app says
+// are English and as the fallback; the Sarvam key comes from
+// C:\jicate-ai\stt\stt.env, written by the box agent) with the whisper venv's python. The worker tells the
 // Control Tower which kinds it can run (`kinds` on every claim) and only gets
 // jobs of those kinds. KINDS=claude,stt (process env) overrides what it finds.
 // The script gets ONE argument, the job's input file (input.json in the
 // per-job temp folder: the payload without links, plus the downloaded media
-// paths), and prints ONE JSON object. Exit 3 = bad input (no retry).
+// paths), and prints ONE JSON object. Exit 3 = bad input (no retry); any
+// other failure, including exit 4 (audio could not be decoded), is retried.
 //
 // TOOLS (spotted plan PR-C, 29 Nov 2026): a task may list tools (ai_tasks.tools).
 // Only TOOL_ALLOWLIST below may be turned on, and today that is WebSearch
@@ -138,6 +140,7 @@ const COOLDOWN_LIMIT_MS = 30 * 60_000;
 const COOLDOWN_AUTH_MS = 6 * 60 * 60_000;
 const cooling = new Map(); // label -> until (ms)
 let noEffortFlag = false;   // set once if this box's CLI rejects --effort
+let noToolsFlag = false;    // set once if this box's CLI rejects --tools (older than 2.1)
 let centralLabels = [];     // accounts whose key the Control Tower holds
 const keyCache = new Map(); // label -> { key, at } (memory only, 10 min)
 
@@ -366,7 +369,7 @@ export function toolsFor(job) {
 }
 
 /** The command-line flags for one run. Pure, so the lockdown can be tested. */
-export function claudeArgs(job, { images = false, noEffort = false, tools = [] } = {}) {
+export function claudeArgs(job, { images = false, noEffort = false, tools = [], noToolsFlag: noTools = false } = {}) {
   const args = [
     '-p', '--model', job.model, '--output-format', 'stream-json', '--verbose',
     '--restricted',              // ignore project/local settings and hooks
@@ -375,6 +378,10 @@ export function claudeArgs(job, { images = false, noEffort = false, tools = [] }
     '--disable-slash-commands',  // no skills
   ];
   const on = tools.filter((t) => TOOL_ALLOWLIST.has(t));
+  // --tools decides which built-in tools are LOADED at all ("" = none). Without
+  // it, --allowedTools '' still loads Read, Edit, Write, Task and others (seen
+  // on Box 2 and on the Mac, 29 Nov 2026); they only lack auto-approval.
+  if (!noTools) args.push('--tools', on.join(','));
   if (on.length) {
     // Only the allow-listed tools this task asked for; every other tool named off.
     args.push('--allowedTools', on.join(','), '--disallowedTools', TOOLS_ALWAYS_OFF.join(','));
@@ -507,7 +514,7 @@ async function runClaude(job, label = 'default', blocks = []) {
   mkdirSync(SANDBOX, { recursive: true });
   const env = await envFor(label);
   const images = blocks.length > 0;
-  const args = claudeArgs(job, { images, noEffort: noEffortFlag, tools: toolsFor(job) });
+  const args = claudeArgs(job, { images, noEffort: noEffortFlag, tools: toolsFor(job), noToolsFlag });
   const timeout = Math.max(10_000, Number(job.timeout_ms) || 120_000);
   return new Promise((resolvePromise, reject) => {
     const child = execFile(
@@ -603,9 +610,11 @@ function clearCooling(label) {
  * account when one hits its limit or its key fails. Order: chosen, the other
  * extra accounts, then the box's own sign-in. Returns { answer, usage, label }.
  */
-async function runWithAccounts(job, choice, blocks = []) {
+async function runWithAccounts(job, choice, blocks = [], { noDefault = false } = {}) {
   const chosen = choice?.use && LABEL_RE.test(choice.use) ? choice.use : 'default';
-  const all = [chosen, ...listAccounts(), ...centralLabels, 'default'].filter((l, i, a) => a.indexOf(l) === i);
+  const all = [chosen, ...listAccounts(), ...centralLabels, 'default']
+    .filter((l, i, a) => a.indexOf(l) === i)
+    .filter((l) => !noDefault || l !== 'default' || chosen === 'default');
   const order = choice?.fallback === false ? [chosen] : all;
   const now = Date.now();
   const ready = order.filter((l) => !(cooling.get(l) > now));
@@ -617,6 +626,17 @@ async function runWithAccounts(job, choice, blocks = []) {
       clearCooling(label);
       return { ...out, label };
     } catch (e) {
+      if (!noToolsFlag && /unknown option.*--tools\b/i.test(String(e?.message))) {
+        noToolsFlag = true;
+        logErr('this Claude CLI does not know --tools; built-in tools stay LOADED (only not approved). Update the CLI on this box.');
+        try {
+          const out = await runClaude(job, label, blocks);
+          clearCooling(label);
+          return { ...out, label };
+        } catch (e2) {
+          e = e2;
+        }
+      }
       if (!noEffortFlag && job.effort && /unknown option.*effort/i.test(String(e?.message))) {
         noEffortFlag = true;
         logErr('this Claude CLI does not know --effort; running without it from now on');
@@ -709,11 +729,36 @@ async function drainOnce() {
 // A 16x16 solid red PNG, for SELFTEST=image (unknown U1).
 const SELFTEST_PNG = 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR4nGO4IyJCEmIY1TCqYfhqAAACcQQQFwFJQgAAAABJRU5ErkJggg==';
 
+/**
+ * Run a SELFTEST the way a real job runs: through runWithAccounts with an
+ * account KEY, never the box's own "default" sign-in (Box 2's saved default
+ * login had expired, 29 Nov 2026, so a default-login pass proved nothing about
+ * real jobs). The account is SELFTEST_ACCOUNT=<label>, else every account key
+ * saved on this box (accounts\<label>.token), in order. SELFTEST_ACCOUNT=default
+ * still tests the box sign-in on purpose. A key the Control Tower keeps is
+ * released only to a worker that is running a job (account-key route, a
+ * security rule left as it is), so a SELFTEST cannot fetch one: prove a
+ * Tower-held key with one real job instead.
+ */
+async function selftestRun(job, blocks = []) {
+  const asked = process.env.SELFTEST_ACCOUNT;
+  if (asked && !LABEL_RE.test(asked)) throw new Error('SELFTEST_ACCOUNT is not a valid account label');
+  const saved = listAccounts();
+  if (!asked && saved.length === 0) {
+    throw new Error(`SELFTEST needs an account key: none saved in ${ACCOUNTS_DIR} (save-claude-account.mjs), and SELFTEST_ACCOUNT is not set`);
+  }
+  if (asked && asked !== 'default') centralLabels = [asked]; // lets keyFor try the Tower (refused unless a job runs)
+  const choice = { use: asked || saved[0], fallback: !asked };
+  const out = await runWithAccounts(job, choice, blocks, { noDefault: true });
+  log(`SELFTEST account=${out.label}`);
+  return out;
+}
+
 async function selftest() {
   if (process.env.SELFTEST === 'websearch') {
     // Proves WebSearch in -p on this box's Max seat, with every other tool off (unknown U2).
     const started = Date.now();
-    const { answer, usage, toolsUsed } = await runClaude({
+    const { answer, usage, toolsUsed } = await selftestRun({
       model: 'sonnet', timeout_ms: 180_000, tools: ['WebSearch'],
       prompt: 'Use the web search tool (you must search, do not answer from memory) to find the official website of Anthropic. Reply with only its domain name.',
     });
@@ -726,17 +771,17 @@ async function selftest() {
     // Proves headless image input with every tool off (unknown U1).
     const started = Date.now();
     const blocks = [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: SELFTEST_PNG } }];
-    const { answer, usage } = await runClaude({
+    const { answer, usage } = await selftestRun({
       model: 'sonnet', timeout_ms: 120_000,
       prompt: 'What single colour fills the attached picture? Reply with one lower-case word.',
-    }, 'default', blocks);
+    }, blocks);
     log(`SELFTEST image answer=${JSON.stringify(answer)} model=${usage.model_id} in ${Date.now() - started}ms`);
     if (!answer.toLowerCase().includes('red')) process.exit(2);
     return;
   }
-  // Proves claude.exe path, the Max sign-in and the locked-down flags on this box.
+  // Proves claude.exe path, an account key and the locked-down flags on this box.
   const started = Date.now();
-  const { answer, usage } = await runClaude({
+  const { answer, usage } = await selftestRun({
     model: 'sonnet', timeout_ms: 120_000, prompt: 'Reply with exactly: pong',
   });
   log(`SELFTEST answer=${JSON.stringify(answer)} model=${usage.model_id} in ${Date.now() - started}ms`);

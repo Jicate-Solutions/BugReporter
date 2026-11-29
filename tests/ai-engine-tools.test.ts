@@ -83,10 +83,16 @@ describe('drain tool allowlist', () => {
     expect(() => drain.toolsFor({ tools: 'WebSearch' })).toThrow(/must be a list/);
   });
 
-  it('no tools: --allowedTools "" exactly as before', () => {
+  it('no tools: none even LOADED (--tools ""), and --allowedTools "" as before', () => {
     const args = drain.claudeArgs({ model: 'sonnet' });
+    expect(args[args.indexOf('--tools') + 1]).toBe('');
     expect(args[args.indexOf('--allowedTools') + 1]).toBe('');
     expect(args).not.toContain('--disallowedTools');
+  });
+
+  it('WebSearch on: --tools loads WebSearch alone', () => {
+    const args = drain.claudeArgs({ model: 'sonnet' }, { tools: ['WebSearch'] });
+    expect(args[args.indexOf('--tools') + 1]).toBe('WebSearch');
   });
 
   it('WebSearch on: only it is allowed, and WebFetch, Read, Bash and the file tools are named off', () => {
@@ -101,5 +107,6 @@ describe('drain tool allowlist', () => {
   it('claudeArgs ignores an unlisted tool even if one slipped past toolsFor', () => {
     const args = drain.claudeArgs({ model: 'sonnet' }, { tools: ['Bash'] });
     expect(args[args.indexOf('--allowedTools') + 1]).toBe('');
+    expect(args[args.indexOf('--tools') + 1]).toBe('');
   });
 });
