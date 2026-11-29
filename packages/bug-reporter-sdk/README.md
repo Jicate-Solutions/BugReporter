@@ -1,9 +1,9 @@
-# @boobalan_jkkn/bug-reporter-sdk
+# @jicate-solutions/bug-reporter-sdk
 
 **Version 1.3.0** - Complete Bug Bounty Platform SDK for React Applications
 
-[![npm version](https://img.shields.io/npm/v/@boobalan_jkkn/bug-reporter-sdk.svg)](https://www.npmjs.com/package/@boobalan_jkkn/bug-reporter-sdk)
-[![npm downloads](https://img.shields.io/npm/dm/@boobalan_jkkn/bug-reporter-sdk.svg)](https://www.npmjs.com/package/@boobalan_jkkn/bug-reporter-sdk)
+[![npm version](https://img.shields.io/npm/v/@jicate-solutions/bug-reporter-sdk.svg)](https://www.npmjs.com/package/@jicate-solutions/bug-reporter-sdk)
+[![npm downloads](https://img.shields.io/npm/dm/@jicate-solutions/bug-reporter-sdk.svg)](https://www.npmjs.com/package/@jicate-solutions/bug-reporter-sdk)
 
 ---
 
@@ -26,7 +26,7 @@
 ## 📦 Installation
 
 ```bash
-npm install @boobalan_jkkn/bug-reporter-sdk
+npm install @jicate-solutions/bug-reporter-sdk
 ```
 
 **Peer Dependencies:**
@@ -51,7 +51,7 @@ Register your application on the JKKN Bug Reporter Platform:
 
 ```tsx
 // app/layout.tsx
-import { BugReporterProvider } from '@boobalan_jkkn/bug-reporter-sdk';
+import { BugReporterProvider } from '@jicate-solutions/bug-reporter-sdk';
 
 export default function RootLayout({ children }) {
   return (
@@ -79,7 +79,7 @@ export default function RootLayout({ children }) {
 
 ```tsx
 // src/App.tsx
-import { BugReporterProvider } from '@boobalan_jkkn/bug-reporter-sdk';
+import { BugReporterProvider } from '@jicate-solutions/bug-reporter-sdk';
 
 function App() {
   return (
@@ -181,7 +181,7 @@ Inside `BugReporterProvider` the hook uses the provider's `apiKey` and `apiUrl`.
 
 ```tsx
 'use client';
-import { useAiTask } from '@boobalan_jkkn/bug-reporter-sdk';
+import { useAiTask } from '@jicate-solutions/bug-reporter-sdk';
 
 export function CoachButton() {
   const { run, status, result, error, loading } = useAiTask();
@@ -210,7 +210,7 @@ export function CoachButton() {
 A plain async function, no React needed. Pass the key and URL yourself.
 
 ```ts
-import { runAiTask } from '@boobalan_jkkn/bug-reporter-sdk';
+import { runAiTask } from '@jicate-solutions/bug-reporter-sdk';
 
 const out = await runAiTask({
   task: 'leak.coach',                 // must be on your app's approved list
@@ -267,7 +267,7 @@ It returns `{ status, result, error, job_id }` and does not throw for refusals, 
 Display and manage bugs submitted by the current user:
 
 ```tsx
-import { MyBugsPanel } from '@boobalan_jkkn/bug-reporter-sdk';
+import { MyBugsPanel } from '@jicate-solutions/bug-reporter-sdk';
 
 function MyBugsPage() {
   return (
@@ -294,7 +294,7 @@ function MyBugsPage() {
 Display leaderboard rankings for bug reporters:
 
 ```tsx
-import { LeaderboardPanel } from '@boobalan_jkkn/bug-reporter-sdk';
+import { LeaderboardPanel } from '@jicate-solutions/bug-reporter-sdk';
 
 function LeaderboardPage() {
   return (
@@ -332,7 +332,7 @@ function LeaderboardPage() {
 ### Basic Setup (Minimal)
 
 ```tsx
-import { BugReporterProvider } from '@boobalan_jkkn/bug-reporter-sdk';
+import { BugReporterProvider } from '@jicate-solutions/bug-reporter-sdk';
 
 <BugReporterProvider
   apiKey="app_your_api_key"
@@ -345,7 +345,7 @@ import { BugReporterProvider } from '@boobalan_jkkn/bug-reporter-sdk';
 ### With User Context
 
 ```tsx
-import { BugReporterProvider } from '@boobalan_jkkn/bug-reporter-sdk';
+import { BugReporterProvider } from '@jicate-solutions/bug-reporter-sdk';
 
 <BugReporterProvider
   apiKey="app_your_api_key"
@@ -366,7 +366,7 @@ import {
   BugReporterProvider,
   MyBugsPanel,
   LeaderboardPanel
-} from '@boobalan_jkkn/bug-reporter-sdk';
+} from '@jicate-solutions/bug-reporter-sdk';
 
 function BugDashboard() {
   return (
@@ -518,7 +518,7 @@ Complete payload sent to platform with all context data.
 ### From v1.2.0 to v1.3.0
 
 ```bash
-npm install @boobalan_jkkn/bug-reporter-sdk@1.3.0
+npm install @jicate-solutions/bug-reporter-sdk@1.3.0
 ```
 
 **✅ No breaking changes!** Fully backward compatible.
@@ -536,7 +536,7 @@ npm install @boobalan_jkkn/bug-reporter-sdk@1.3.0
 ### From v1.0.x or v1.1.0
 
 ```bash
-npm install @boobalan_jkkn/bug-reporter-sdk@latest
+npm install @jicate-solutions/bug-reporter-sdk@latest
 ```
 
 All features work automatically - no configuration changes needed!
@@ -611,7 +611,7 @@ MIT © Boobalan JKKN
 
 ## 🔗 Links
 
-- **npm Package:** https://www.npmjs.com/package/@boobalan_jkkn/bug-reporter-sdk
+- **npm Package:** https://www.npmjs.com/package/@jicate-solutions/bug-reporter-sdk
 - **GitHub Repository:** https://github.com/boobalan-jkkn/centralized-bug-reporter
 - **Bug Reporter Platform:** https://your-platform.vercel.app
 
