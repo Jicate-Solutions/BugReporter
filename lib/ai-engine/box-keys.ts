@@ -46,6 +46,17 @@ export const BOX_KEY_TARGETS: readonly BoxKeyTarget[] = [
     file: 'C:\\jicate-ai\\stt\\stt.env',
     name: 'SARVAM_API_KEY',
     description: 'Sarvam speech-to-text key Box 2 uses to turn Tamil and Tanglish reel voiceovers into text.'
+  },
+  {
+    // Read only by windows/bug-fixer-desk/github.mjs, which hands it to its own
+    // git/gh child process and refuses anything but a fine-grained github_pat_
+    // token. bugfix-box2.env is made at install by new-runner-token.ps1.
+    id: 'bug-fixer-github-token',
+    host: 'DESKTOP-1LB1FCS',
+    file: 'C:\\jicate-ai\\bug-fixer-desk\\bugfix-box2.env',
+    name: 'BUGFIX_GITHUB_TOKEN',
+    description:
+      'Fine-grained GitHub token for Jicate-Solutions/jkkn-pms-frontend only (Contents and Pull requests): the Box 2 bug fixer desk clones, pushes box-fix/ branches and opens draft PRs with it.'
   }
 ];
 

@@ -67,7 +67,7 @@ describe('sealing', () => {
 });
 
 describe('allow-list', () => {
-  it('holds exactly the Box 2 build worker token and the Box 2 Sarvam key', () => {
+  it('holds exactly the Box 2 build worker token, the Box 2 Sarvam key and the bug fixer desk token', () => {
     expect(keys.BOX_KEY_TARGETS).toEqual([
       expect.objectContaining({
         id: TARGET,
@@ -81,6 +81,12 @@ describe('allow-list', () => {
         file: 'C:\\jicate-ai\\stt\\stt.env',
         name: 'SARVAM_API_KEY',
         description: 'Sarvam speech-to-text key Box 2 uses to turn Tamil and Tanglish reel voiceovers into text.'
+      }),
+      expect.objectContaining({
+        id: 'bug-fixer-github-token',
+        host: 'DESKTOP-1LB1FCS',
+        file: 'C:\\jicate-ai\\bug-fixer-desk\\bugfix-box2.env',
+        name: 'BUGFIX_GITHUB_TOKEN'
       })
     ]);
     expect(keys.resolveBoxKeyTarget('desktop-1lb1fcs', 'stt-sarvam-api-key')?.name).toBe('SARVAM_API_KEY');

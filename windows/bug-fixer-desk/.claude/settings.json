@@ -8,16 +8,18 @@
       "Read(./CLAUDE.md)",
       "Edit(./work/**)",
       "Bash(node tower.mjs:*)",
-      "Bash(cd work/:*)",
-      "Bash(cd ..)",
+      "Bash(node github.mjs clone)",
+      "Bash(node github.mjs fetch)",
+      "Bash(node github.mjs push box-fix/:*)",
+      "Bash(node github.mjs pr-create --head box-fix/:*)",
+      "Bash(node github.mjs pr-list --search:*)",
+      "Bash(cd work/jkkn-pms-frontend)",
       "Bash(cd ../..)",
       "Bash(ls work/:*)",
       "Bash(pwd)",
       "Bash(date:*)",
       "Bash(mkdir work/:*)",
       "Bash(rm -rf work/:*)",
-      "Bash(git clone https://github.com/Jicate-Solutions/jkkn-pms-frontend.git work/jkkn-pms-frontend)",
-      "Bash(git -C work/jkkn-pms-frontend fetch origin:*)",
       "Bash(git -C work/jkkn-pms-frontend checkout -b box-fix/:*)",
       "Bash(git -C work/jkkn-pms-frontend reset --hard)",
       "Bash(git -C work/jkkn-pms-frontend clean -fd)",
@@ -25,7 +27,6 @@
       "Bash(git -C work/jkkn-pms-frontend stash pop)",
       "Bash(git -C work/jkkn-pms-frontend add:*)",
       "Bash(git -C work/jkkn-pms-frontend commit -F ../commit-msg.txt)",
-      "Bash(git -C work/jkkn-pms-frontend push -u origin box-fix/:*)",
       "Bash(git -C work/jkkn-pms-frontend status:*)",
       "Bash(git -C work/jkkn-pms-frontend diff:*)",
       "Bash(git -C work/jkkn-pms-frontend log:*)",
@@ -34,8 +35,6 @@
       "Bash(git status:*)",
       "Bash(git diff:*)",
       "Bash(git log:*)",
-      "Bash(gh pr create --repo Jicate-Solutions/jkkn-pms-frontend:*)",
-      "Bash(gh pr list --repo Jicate-Solutions/jkkn-pms-frontend:*)",
       "Bash(npm ci:*)",
       "Bash(npm run typecheck)",
       "Bash(npm run lint)",
@@ -90,14 +89,28 @@
       "Bash(type:*)",
       "Bash(env:*)",
       "Bash(printenv:*)",
-      "Bash(vercel:*)"
+      "Bash(vercel:*)",
+      "Bash(gh:*)",
+      "Bash(git clone:*)",
+      "Bash(git fetch:*)",
+      "Bash(git push:*)",
+      "Bash(git -C work/jkkn-pms-frontend fetch:*)",
+      "Bash(git -C work/jkkn-pms-frontend push:*)",
+      "CronCreate",
+      "Edit(./github.mjs)",
+      "Read(./gh-config/**)"
     ]
   },
   "hooks": {
     "PreToolUse": [
       {
         "matcher": "*",
-        "hooks": [{ "type": "command", "command": "node \"$CLAUDE_PROJECT_DIR/guard.mjs\"" }]
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/guard.mjs\""
+          }
+        ]
       }
     ]
   }

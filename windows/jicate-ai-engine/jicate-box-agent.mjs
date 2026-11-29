@@ -385,6 +385,12 @@ export const BOX_KEY_TARGETS = [
     file: 'C:\\jicate-ai\\stt\\stt.env',
     name: 'SARVAM_API_KEY',
   },
+  {
+    box: 'DESKTOP-1LB1FCS',
+    id: 'bug-fixer-github-token',
+    file: 'C:\\jicate-ai\\bug-fixer-desk\\bugfix-box2.env',
+    name: 'BUGFIX_GITHUB_TOKEN',
+  },
 ];
 /** Same rule as the Tower: one env line, no quoting needed. */
 export const BOX_KEY_VALUE = /^[!%&()*+,\-./0-9:;<=>?@A-Z[\]^_a-z{|}~]{8,1000}$/;

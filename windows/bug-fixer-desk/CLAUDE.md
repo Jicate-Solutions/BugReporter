@@ -32,7 +32,8 @@ never "find a way round". The guard is a rail, not permission: anything it misse
 4. **Never read or print a secret**: env files, `bugfix-box2.env`, the gh sign-in, Claude's login.
 5. **Write only inside `work/`.** Never change `.git`, `.github`, `.claude`, `package.json`, the lock
    file or any config file. No new dependencies. At most 15 changed files per fix.
-6. **Talk to the Tower only through `node tower.mjs …`.** Never change a bug's status, never message
+6. **Reach GitHub only through `node github.mjs …`** (clone, fetch, push, draft PR, PR search); never
+   run `gh`, `git clone`, `git fetch` or `git push` yourself. **Talk to the Tower only through `node tower.mjs …`.** Never change a bug's status, never message
    a person, never post anywhere else.
 7. **Time cap.** Each bug has a deadline (printed by `node tower.mjs start`). Past it, stop that bug,
    report it, move on. The Tower records anything late as timed out.
