@@ -701,7 +701,7 @@ async function drainOnce() {
     return { worked: true, rateLimited: Boolean(e?.rateLimited) };
   } finally {
     if (jobDir) {
-      try { rmSync(jobDir, { recursive: true, force: true }); } catch (e) { logErr(`could not delete ${jobDir}: ${String(e?.message || e).slice(0, 120)}`); }
+      try { rmSync(jobDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch (e) { logErr(`could not delete ${jobDir}: ${String(e?.message || e).slice(0, 120)}`); }
     }
   }
 }
