@@ -1,0 +1,12 @@
+# reel_fetch.py (spotted.reel_from_link) on Box 2, in the SAME venv as
+# transcribe.py (C:\jicate-ai\stt\venv, which already has av==16.0.1 from
+# stt-requirements.txt; PyAV cuts the frames and the sound, so no ffmpeg
+# program is needed).
+# Install with:  <venv>\Scripts\python.exe -m pip install -r reel-requirements.txt
+# (a box step: needs the Director's word).
+#
+# yt-dlp 2026.10.26 needs Python 3.11 or newer: check the venv first with
+# <venv>\Scripts\python.exe --version. Pinned on purpose (a release more than
+# two weeks old); Instagram changes often, so a newer pin may be needed later,
+# by a reviewed PR, never by a bare "pip install -U".
+yt-dlp==2026.10.26

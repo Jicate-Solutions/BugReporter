@@ -1,0 +1,193 @@
+"""
+Tests for windows/jicate-ai-engine/reel_fetch.py with fake engines (no yt-dlp,
+no PyAV, no network). Run by tests/ai-reel-link.test.ts:
+    python3 -I -B tests/stt/test_reel_fetch.py
+"""
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "windows", "jicate-ai-engine"))
+import reel_fetch as r  # noqa: E402
+
+CDN = "https://scontent-maa2-1.cdninstagram.com/v/t66/abc.mp4?oh=x"
+
+
+def fmt(fid, v="avc1", a="mp4a", h=1280, size=None, url=CDN):
+    f = {"format_id": fid, "url": url, "vcodec": v, "acodec": a, "height": h}
+    if size is not None:
+        f["filesize"] = size
+    return f
+
+
+class Fakes:
+    def __init__(self, info=None, raise_extract=None):
+        self.calls = []
+        self.info = info if info is not None else {
+            "duration": 42.0, "description": "Ba Da Bom, Anna Nagar. Try the bun butter jam!", "channel": "foodie",
+            "formats": [fmt("both")],
+        }
+        self.raise_extract = raise_extract
+        self.deps = {"extract": self.extract, "download": self.download, "frames": self.frames, "audio": self.audio}
+
+    def extract(self, url, out_dir):
+        self.calls.append(("extract", url))
+        if self.raise_extract:
+            raise r.NotFetched(self.raise_extract)
+        return self.info
+
+    def download(self, info, fid, out_dir, name):
+        self.calls.append(("download", fid))
+        path = os.path.join(out_dir, f"{name}.mp4")
+        with open(path, "wb") as f:
+            f.write(b"x")
+        return path
+
+    def frames(self, video, times, out_dir):
+        self.calls.append(("frames", os.path.basename(video), times))
+        return [{"index": i, "t": t, "path": os.path.join(out_dir, f"frame-{i}.jpg"), "bytes": 10} for i, t in enumerate(times)]
+
+    def audio(self, path, out_dir):
+        self.calls.append(("audio", os.path.basename(path)))
+        return {"path": os.path.join(out_dir, "voice.wav"), "seconds": 42.0, "cut": False}
+
+
+def run(fakes, inp=None):
+    with tempfile.TemporaryDirectory() as d:
+        out = r.run(inp or {"kind": "reel", "shortcode": "C1a2B3c4D5e"}, d, fakes.deps)
+        left = sorted(os.listdir(d))
+    return out, left
+
+
+class LinkTests(unittest.TestCase):
+    def test_link_is_rebuilt_from_the_shortcode_only(self):
+        self.assertEqual(r.reel_url({"kind": "reel", "shortcode": "C1a2B3c4D5e"}), "https://www.instagram.com/reel/C1a2B3c4D5e/")
+        self.assertEqual(r.reel_url({"kind": "p", "shortcode": "Abc_-12"}), "https://www.instagram.com/p/Abc_-12/")
+        for bad in [{"kind": "reels", "shortcode": "Abcdef"}, {"kind": "reel", "shortcode": "../x"},
+                    {"kind": "reel", "shortcode": "abc"}, {"kind": "reel", "shortcode": "a/b/c/d/e"},
+                    {"kind": "reel", "shortcode": "x@evil.com"}, {"kind": "reel"}, {}]:
+            with self.assertRaises(r.BadInput):
+                r.reel_url(bad)
+
+    def test_media_hosts(self):
+        self.assertTrue(r.host_ok(CDN))
+        self.assertTrue(r.host_ok("https://video.fmaa1-1.fna.fbcdn.net/o1/v/x.mp4"))
+        for bad in ["http://scontent.cdninstagram.com/a.mp4", "https://evil.com/a.mp4", "https://cdninstagram.com.evil.com/a",
+                    "https://127.0.0.1/a", "https://user:pw@x.cdninstagram.com/a", "https://x.cdninstagram.com:8443/a", "file:///etc/passwd"]:
+            self.assertFalse(r.host_ok(bad), bad)
+
+    def test_options_have_no_cookies_no_login_no_cache_instagram_only(self):
+        o = r.ydl_options("/tmp/x")
+        self.assertEqual(o["allowed_extractors"], ["instagram"])
+        self.assertIsNone(o["cookiefile"])
+        self.assertFalse(o["usenetrc"])
+        self.assertFalse(o["cachedir"])
+        self.assertNotIn("cookiesfrombrowser", o)
+        self.assertNotIn("username", o)
+        self.assertNotIn("password", o)
+        self.assertEqual(o["max_filesize"], r.MAX_BYTES)
+
+
+class FormatTests(unittest.TestCase):
+    def test_prefers_one_file_with_picture_and_sound(self):
+        info = {"formats": [fmt("v", a="none"), fmt("a", v="none", h=None), fmt("both-low", h=640), fmt("both-hi", h=1280)]}
+        self.assertEqual(r.pick_formats(info), {"main": "both-hi", "sound": None, "spare": None})
+
+    def test_codecs_not_stated_counts_as_picture_and_maybe_sound(self):
+        # Instagram's plain mp4 files often come with vcodec/acodec None.
+        info = {"formats": [fmt("plain", v=None, a=None, h=1280), fmt("a", v="none", h=None)]}
+        self.assertEqual(r.pick_formats(info), {"main": "plain", "sound": None, "spare": "a"})
+        info = {"formats": [fmt("plain", v=None, a=None, h=1280), fmt("known", h=640)]}
+        self.assertEqual(r.pick_formats(info)["main"], "known")
+
+    def test_separate_picture_and_sound_when_no_single_file(self):
+        info = {"formats": [fmt("v720", a="none", h=1280), fmt("v1080", a="none", h=1920), fmt("a", v="none", h=None)]}
+        # 1920 is taller than MAX_HEIGHT
+        self.assertEqual(r.pick_formats(info), {"main": "v720", "sound": "a", "spare": None})
+
+    def test_too_big_and_wrong_host_and_none(self):
+        with self.assertRaises(r.NotFetched) as e:
+            r.pick_formats({"formats": [fmt("big", size=r.MAX_BYTES + 1)]})
+        self.assertEqual(e.exception.detail, "too_big")
+        with self.assertRaises(r.NotFetched) as e:
+            r.pick_formats({"formats": [fmt("x", url="https://evil.com/a.mp4")]})
+        self.assertEqual(e.exception.detail, "blocked_host")
+        with self.assertRaises(r.NotFetched) as e:
+            r.pick_formats({"formats": []})
+        self.assertEqual(e.exception.detail, "no_video")
+
+    def test_frame_times(self):
+        self.assertEqual(r.frame_times(40), [5.0, 15.0, 25.0, 35.0])
+        self.assertEqual(r.frame_times(None), [0.0])
+
+    def test_error_codes_never_carry_the_message(self):
+        self.assertEqual(r.detail_for("ERROR: [Instagram] C1a: Requested content is not available, rate-limit reached or login required"), "login_required")
+        self.assertEqual(r.detail_for("HTTP Error 404: Not Found"), "not_available")
+        self.assertEqual(r.detail_for("something odd"), "fetch_failed")
+
+
+class RunTests(unittest.TestCase):
+    def test_fetched_reel(self):
+        f = Fakes()
+        out, left = run(f)
+        self.assertTrue(out["fetched"])
+        self.assertEqual(out["caption"], "Ba Da Bom, Anna Nagar. Try the bun butter jam!")
+        self.assertEqual(out["duration_s"], 42.0)
+        self.assertEqual(len(out["frames"]), 4)
+        self.assertEqual(out["audio"]["seconds"], 42.0)
+        self.assertEqual(f.calls[0], ("extract", "https://www.instagram.com/reel/C1a2B3c4D5e/"))
+        self.assertNotIn("part0.mp4", left)  # the video is deleted once cut
+
+    def test_separate_files_cut_sound_from_the_sound_file(self):
+        f = Fakes(info={"duration": 10, "formats": [fmt("v", a="none"), fmt("a", v="none", h=None)]})
+        out, left = run(f)
+        self.assertTrue(out["fetched"])
+        self.assertIn(("audio", "part1.mp4"), f.calls)
+        self.assertEqual(left, [])
+
+    def test_login_wall_is_a_clean_answer(self):
+        out, _ = run(Fakes(raise_extract="login_required"))
+        self.assertEqual(out, {"fetched": False, "detail": "login_required"})
+
+    def test_too_long_is_refused_before_download(self):
+        f = Fakes(info={"duration": r.MAX_SECONDS + 1, "formats": [fmt("both")]})
+        out, _ = run(f)
+        self.assertEqual(out, {"fetched": False, "detail": "too_long"})
+        self.assertFalse(any(c[0] == "download" for c in f.calls))
+
+    def test_post_with_several_items_takes_the_first_video(self):
+        f = Fakes(info={"_type": "playlist", "entries": [{"formats": [fmt("first")], "duration": 5}, {"formats": [fmt("second")]}]})
+        out, _ = run(f, {"kind": "p", "shortcode": "Abcdef1"})
+        self.assertTrue(out["fetched"])
+        self.assertIn(("download", "first"), f.calls)
+
+    def test_plain_file_without_sound_fetches_the_spare_sound_file(self):
+        f = Fakes(info={"duration": 10, "formats": [fmt("plain", v=None, a=None), fmt("a", v="none", h=None)]})
+        f.deps["audio"] = lambda p, d: None if p.endswith("part0.mp4") else {"path": p, "seconds": 10, "cut": False}
+        out, left = run(f)
+        self.assertEqual([c[1] for c in f.calls if c[0] == "download"], ["plain", "a"])
+        self.assertEqual(out["audio"]["seconds"], 10)
+
+    def test_no_sound_still_fetched(self):
+        f = Fakes()
+        f.deps["audio"] = lambda p, d: None
+        out, _ = run(f)
+        self.assertTrue(out["fetched"])
+        self.assertIsNone(out["audio"])
+
+    def test_main_prints_one_json_line_and_bad_input_exits_3(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "input.json")
+            with open(p, "w") as fh:
+                json.dump({"kind": "reel", "shortcode": "C1a2B3c4D5e"}, fh)
+            self.assertEqual(r.main(["x", p], Fakes(raise_extract="not_available").deps), 0)
+            with open(p, "w") as fh:
+                json.dump({"kind": "reel", "shortcode": "../../etc"}, fh)
+            self.assertEqual(r.main(["x", p], Fakes().deps), r.EXIT_BAD_INPUT)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

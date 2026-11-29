@@ -1,0 +1,398 @@
+"""
+JICATE AI engine - fetch one PUBLIC Instagram reel (spotted.reel_from_link).
+
+Run by jicate-ai-drain.mjs on Box 2 for a job of runner_kind 'reel', with the
+same venv python as transcribe.py (C:\\jicate-ai\\stt\\venv):
+
+    <venv python> reel_fetch.py <input.json>
+
+input.json (written by the drain into the job's temp folder):
+    {"kind": "reel" | "p", "shortcode": "<letters, digits, _ and ->"}
+
+The link is REBUILT here from the shortcode
+(https://www.instagram.com/<kind>/<shortcode>/): nothing the app typed is
+ever fetched as a link, so another host, a port or an internal address cannot
+be reached through it (SSRF).
+
+LIMITS (Director, 29 Nov 2026, "Build it, with limits"):
+  - public reels only: no sign-in, no cookies, no .netrc, no cache, and only
+    yt-dlp's Instagram extractor is loaded (allowed_extractors).
+  - at most MAX_SECONDS long and MAX_BYTES big, checked from the metadata
+    before anything is downloaded, and again on the file.
+  - media is downloaded only from Instagram's own CDN hosts (MEDIA_HOST_SUFFIXES).
+  - every file is written in the job folder (the drain deletes it afterwards);
+    the video itself is deleted here as soon as frames and sound are cut.
+
+No ffmpeg program is needed: one single file that has both picture and sound
+is picked when Instagram offers one (no merge); otherwise a picture-only and a
+sound-only file are fetched separately. Frames (JPEG) and sound (16 kHz mono
+WAV, the first AUDIO_SECONDS) are cut with PyAV, which the venv already has
+for faster-whisper.
+
+Prints ONE JSON object on stdout (ASCII-escaped):
+    fetched:   {"fetched": true, "caption", "duration_s", "uploader",
+                "frames": [{"index", "t", "path", "bytes"}],
+                "audio": {"path", "seconds", "cut"} | null, "detail": null}
+    not:       {"fetched": false, "detail": "<code>"}   (code below)
+Exit 0 either way: a reel that cannot be fetched is an answer, not a crash.
+Exit 3 = bad input (no valid shortcode). The link and the caption are never
+written to stderr.
+
+detail codes: login_required, not_available, too_long, too_big, no_video,
+blocked_host, fetch_failed, bad_link.
+"""
+
+import json
+import os
+import re
+import sys
+import wave
+from urllib.parse import urlsplit
+
+EXIT_BAD_INPUT = 3
+
+SHORTCODE_RE = re.compile(r"^[A-Za-z0-9_-]{5,64}$")
+KINDS = ("reel", "p")
+MAX_SECONDS = 180          # Instagram reels run up to 3 minutes
+MAX_BYTES = 50 * 1024 * 1024
+MAX_HEIGHT = 1280          # a 720x1280 file is plenty for 4 frames
+FRAMES = 4
+FRAME_WIDTH = 720          # frames are scaled down to this width at most
+AUDIO_SECONDS = 90         # transcribe.py takes at most 95 s
+AUDIO_RATE = 16000
+CAPTION_MAX = 4000
+SOCKET_TIMEOUT_S = 20
+# Instagram serves reel files from its own CDN; refuse anything else.
+MEDIA_HOST_SUFFIXES = (".cdninstagram.com", ".fbcdn.net")
+
+
+class BadInput(Exception):
+    """Input this script can never handle: exit 3."""
+
+
+class NotFetched(Exception):
+    """The reel cannot be fetched; .detail is the code for the app."""
+
+    def __init__(self, detail):
+        super().__init__(detail)
+        self.detail = detail
+
+
+# ── small pure helpers ───────────────────────────────────────────────────────
+
+def reel_url(inp):
+    """The only link this script ever fetches, rebuilt from the shortcode."""
+    kind = inp.get("kind")
+    code = inp.get("shortcode")
+    if kind not in KINDS or not isinstance(code, str) or not SHORTCODE_RE.match(code):
+        raise BadInput("kind must be reel or p, with a valid shortcode")
+    return f"https://www.instagram.com/{kind}/{code}/"
+
+
+def host_ok(url):
+    """True when a media link is https on Instagram's own CDN."""
+    try:
+        p = urlsplit(url)
+    except ValueError:
+        return False
+    host = (p.hostname or "").lower()
+    return p.scheme == "https" and p.port in (None, 443) and not p.username and host.endswith(MEDIA_HOST_SUFFIXES)
+
+
+def detail_for(message):
+    """Map a yt-dlp error message to a short code. The message itself is never passed on."""
+    m = str(message or "").lower()
+    if any(w in m for w in ("login", "log in", "cookies", "rate-limit", "rate limit", "private", "checkpoint")):
+        return "login_required"
+    if any(w in m for w in ("not available", "404", "not found", "unavailable", "removed", "deleted")):
+        return "not_available"
+    return "fetch_failed"
+
+
+def _size(f):
+    v = f.get("filesize") or f.get("filesize_approx")
+    return v if isinstance(v, (int, float)) and v > 0 else None
+
+
+def _fits(f):
+    """A format small enough, from a CDN host, not taller than MAX_HEIGHT."""
+    s = _size(f)
+    h = f.get("height")
+    return (
+        isinstance(f.get("url"), str)
+        and host_ok(f["url"])
+        and (s is None or s <= MAX_BYTES)
+        and (not isinstance(h, (int, float)) or h <= MAX_HEIGHT)
+    )
+
+
+def _video(f):
+    """Has picture. yt-dlp leaves vcodec None when Instagram does not say (its plain mp4 files)."""
+    v = f.get("vcodec")
+    return v != "none" and (isinstance(v, str) or bool(f.get("height") or f.get("width")))
+
+
+def _sound(f):
+    """Has sound, or may have (acodec None = not said)."""
+    return f.get("acodec") != "none"
+
+
+def _sound_only(f):
+    return f.get("vcodec") == "none" and isinstance(f.get("acodec"), str) and f["acodec"] != "none"
+
+
+def pick_formats(info):
+    """
+    What to fetch: {"main": a file with picture (and sound when it has it),
+    "sound": a sound-only file to fetch too, or None, "spare": a sound-only file
+    to fetch only if main turns out to have no sound}. Picture and sound in one
+    file is preferred (no merge, so no ffmpeg); a file whose codecs are known
+    beats one whose codecs Instagram did not state; then the tallest that fits.
+    Raises NotFetched.
+    """
+    formats = [f for f in (info.get("formats") or []) if isinstance(f, dict) and f.get("format_id")]
+    if not formats:
+        raise NotFetched("no_video")
+    if not any(isinstance(f.get("url"), str) and host_ok(f["url"]) for f in formats):
+        raise NotFetched("blocked_host")
+    fitting = [f for f in formats if _fits(f)]
+    rank = lambda f: (isinstance(f.get("acodec"), str), f.get("height") or 0, -(_size(f) or 0))  # noqa: E731
+    audio = sorted([f for f in fitting if _sound_only(f)], key=lambda f: -(f.get("abr") or 0))
+    spare = audio[0]["format_id"] if audio else None
+    both = sorted([f for f in fitting if _video(f) and _sound(f)], key=rank, reverse=True)
+    if both:
+        known = isinstance(both[0].get("acodec"), str)
+        return {"main": both[0]["format_id"], "sound": None, "spare": None if known else spare}
+    video = sorted([f for f in fitting if _video(f)], key=rank, reverse=True)
+    if video:
+        return {"main": video[0]["format_id"], "sound": spare, "spare": None}
+    if any(_size(f) and _size(f) > MAX_BYTES for f in formats):
+        raise NotFetched("too_big")
+    raise NotFetched("no_video")
+
+
+def frame_times(duration, n=FRAMES):
+    """n moments spread over the reel, away from the very start and end."""
+    d = float(duration) if isinstance(duration, (int, float)) and duration > 0 else 0.0
+    if d <= 0:
+        return [0.0]
+    return [round(d * (2 * i + 1) / (2 * n), 2) for i in range(n)]
+
+
+def ydl_options(out_dir):
+    """yt-dlp options: Instagram only, no cookies, no login, no cache, no config files."""
+    return {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "noplaylist": True,
+        "allowed_extractors": ["instagram"],
+        "cookiefile": None,
+        "usenetrc": False,
+        "cachedir": False,
+        "socket_timeout": SOCKET_TIMEOUT_S,
+        "retries": 1,
+        "extractor_retries": 1,
+        "fragment_retries": 1,
+        "max_filesize": MAX_BYTES,
+        "overwrites": True,
+        "restrictfilenames": True,
+        "paths": {"home": out_dir, "temp": out_dir},
+        "writethumbnail": False,
+        "writesubtitles": False,
+        "writeinfojson": False,
+    }
+
+
+# ── the real engines (replaced by fakes in tests) ────────────────────────────
+
+def ydl_extract(url, out_dir):
+    """Metadata only (no download). Raises NotFetched on a yt-dlp error."""
+    import yt_dlp
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_options(out_dir)) as ydl:
+            info = ydl.extract_info(url, download=False)
+            return ydl.sanitize_info(info)
+    except yt_dlp.utils.DownloadError as e:
+        raise NotFetched(detail_for(e))
+
+
+def ydl_download(info, format_id, out_dir, name):
+    """Fetch one format of an already-read reel to <out_dir>/<name>.<ext>. Returns the path."""
+    import yt_dlp
+
+    opts = dict(ydl_options(out_dir), format=format_id, outtmpl={"default": f"{name}.%(ext)s"})
+    # A fresh entry with only the formats: an already-processed entry carries a
+    # top-level url for its own format pick, which yt-dlp would fetch instead.
+    fresh = {k: info[k] for k in ("id", "title", "extractor", "extractor_key", "webpage_url", "duration") if k in info}
+    fresh["formats"] = [dict(f) for f in info.get("formats") or []]
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            done = ydl.process_ie_result(fresh, download=True)
+            path = (done.get("requested_downloads") or [{}])[0].get("filepath") or ydl.prepare_filename(done)
+    except yt_dlp.utils.DownloadError as e:
+        raise NotFetched(detail_for(e))
+    if not path or not os.path.isfile(path):
+        raise NotFetched("too_big")  # yt-dlp skips a file over max_filesize without an error
+    if os.path.getsize(path) > MAX_BYTES:
+        raise NotFetched("too_big")
+    return path
+
+
+def cut_frames(video_path, times, out_dir):
+    """JPEG frames at the given times, scaled to FRAME_WIDTH at most. [] when none decode."""
+    from fractions import Fraction
+
+    import av
+
+    frames = []
+    with av.open(video_path) as box:
+        streams = box.streams.video
+        if not streams:
+            return []
+        stream = streams[0]
+        for i, t in enumerate(times):
+            try:
+                box.seek(int(t / stream.time_base) if stream.time_base else 0, stream=stream, any_frame=False, backward=True)
+                frame = None
+                for f in box.decode(stream):
+                    frame = f
+                    if f.time is None or f.time >= t:
+                        break
+                if frame is None:
+                    continue
+                w = min(FRAME_WIDTH, frame.width)
+                h = max(2, int(round(frame.height * w / frame.width / 2)) * 2)
+                w = max(2, w - (w % 2))
+                small = frame.reformat(width=w, height=h, format="yuvj420p")
+                enc = av.CodecContext.create("mjpeg", "w")
+                enc.width, enc.height, enc.pix_fmt = w, h, "yuvj420p"
+                enc.time_base = Fraction(1, 25)
+                data = b"".join(bytes(p) for p in enc.encode(small)) + b"".join(bytes(p) for p in enc.encode(None))
+                if not data:
+                    continue
+                path = os.path.join(out_dir, f"frame-{len(frames)}.jpg")
+                with open(path, "wb") as fh:
+                    fh.write(data)
+                frames.append({"index": len(frames), "t": round(float(t), 2), "path": path, "bytes": len(data)})
+            except Exception:  # noqa: BLE001 - one bad moment must not lose the others
+                continue
+    return frames
+
+
+def cut_audio(media_path, out_dir, max_s=AUDIO_SECONDS):
+    """The first max_s seconds of sound as 16 kHz mono 16-bit WAV, or None when there is no sound."""
+    import av
+
+    with av.open(media_path) as box:
+        if not box.streams.audio:
+            return None
+        stream = box.streams.audio[0]
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=AUDIO_RATE)
+        limit = int(max_s * AUDIO_RATE)
+        chunks, n, cut = [], 0, False
+        for frame in box.decode(stream):
+            for out in resampler.resample(frame):
+                b = bytes(out.planes[0])[: out.samples * 2]
+                chunks.append(b)
+                n += out.samples
+            if n >= limit:
+                cut = True
+                break
+        if not cut:
+            for out in resampler.resample(None):
+                chunks.append(bytes(out.planes[0])[: out.samples * 2])
+                n += out.samples
+    pcm = b"".join(chunks)[: limit * 2]
+    if len(pcm) < AUDIO_RATE // 5 * 2:  # under 0.2 s: no usable sound
+        return None
+    path = os.path.join(out_dir, "voice.wav")
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(AUDIO_RATE)
+        w.writeframes(pcm)
+    return {"path": path, "seconds": round(len(pcm) / 2 / AUDIO_RATE, 2), "cut": cut}
+
+
+# ── the job ──────────────────────────────────────────────────────────────────
+
+def run(inp, out_dir, deps=None):
+    """Fetch one reel. `deps` replaces the engines in tests: extract, download, frames, audio."""
+    d = {"extract": ydl_extract, "download": ydl_download, "frames": cut_frames, "audio": cut_audio}
+    d.update(deps or {})
+    url = reel_url(inp)
+    try:
+        info = d["extract"](url, out_dir)
+        if not isinstance(info, dict):
+            raise NotFetched("not_available")
+        if info.get("_type") in ("playlist", "multi_video"):
+            # A /p/ post with several items: take its first video.
+            entries = [e for e in (info.get("entries") or []) if isinstance(e, dict) and e.get("formats")]
+            if not entries:
+                raise NotFetched("no_video")
+            info = entries[0]
+        duration = info.get("duration")
+        if isinstance(duration, (int, float)) and duration > MAX_SECONDS:
+            raise NotFetched("too_long")
+        pick = pick_formats(info)
+        paths = [d["download"](info, pick["main"], out_dir, "part0")]
+        if pick["sound"]:
+            paths.append(d["download"](info, pick["sound"], out_dir, "part1"))
+    except NotFetched as e:
+        return {"fetched": False, "detail": e.detail}
+
+    frames = d["frames"](paths[0], frame_times(duration), out_dir)
+
+    def sound_of(path):
+        try:
+            return d["audio"](path, out_dir)
+        except Exception:  # noqa: BLE001 - no voice-over is fine; caption and frames still count
+            return None
+
+    audio = sound_of(paths[-1])
+    if audio is None and pick["spare"]:
+        # The picture file had no sound after all: fetch the sound-only file.
+        try:
+            paths.append(d["download"](info, pick["spare"], out_dir, "part1"))
+            audio = sound_of(paths[-1])
+        except NotFetched:
+            audio = None
+    for p in set(paths):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    caption = info.get("description")
+    caption = caption[:CAPTION_MAX] if isinstance(caption, str) and caption.strip() else None
+    uploader = info.get("channel") or info.get("uploader_id") or info.get("uploader")
+    return {
+        "fetched": True,
+        "caption": caption,
+        "duration_s": round(float(duration), 2) if isinstance(duration, (int, float)) else None,
+        "uploader": uploader[:100] if isinstance(uploader, str) else None,
+        "frames": frames,
+        "audio": audio,
+        "detail": None,
+    }
+
+
+def main(argv, deps=None):
+    if len(argv) != 2:
+        print("usage: reel_fetch.py <input.json>", file=sys.stderr)
+        return EXIT_BAD_INPUT
+    try:
+        with open(argv[1], encoding="utf-8") as f:
+            inp = json.load(f)
+        out = run(inp, os.path.dirname(os.path.abspath(argv[1])), deps)
+    except BadInput as e:
+        print(f"bad input: {e}", file=sys.stderr)
+        return EXIT_BAD_INPUT
+    sys.stdout.write(json.dumps(out, ensure_ascii=True) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
