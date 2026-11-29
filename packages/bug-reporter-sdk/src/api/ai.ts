@@ -60,9 +60,9 @@ export interface RunAiTaskOptions {
   apiKey: string;
   /** The platform's base URL, same value given to BugReporterProvider. */
   apiUrl: string;
-  /** Stop waiting after this long. Default 180000 (3 minutes). */
+  /** Stop waiting after this long. Default 180000 (3 minutes); held to 1 s .. 15 min. */
   timeoutMs?: number;
-  /** First wait between polls; grows 1.5x per poll up to 15 s. Default 2500. */
+  /** First wait between polls; grows 1.5x per poll up to 15 s. Default 2500, at least 500. */
   pollMs?: number;
   debug?: boolean;
 }
@@ -92,6 +92,26 @@ interface Reply {
     };
   } | null;
   retryAfterHeader: string | null;
+}
+
+const MIN_TIMEOUT_MS = 1_000;
+const MAX_TIMEOUT_MS = 15 * 60_000;
+const MIN_POLL_MS = 500;
+
+/**
+ * A non-finite timeout (Infinity, NaN) would make the deadline NaN and the
+ * poll loop spin forever, so it falls back to the default; finite values are
+ * held to 1 s .. 15 min.
+ */
+function clampTimeout(ms: number | undefined): number {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return DEFAULT_TIMEOUT_MS;
+  return Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, ms));
+}
+
+/** A zero or negative poll interval would hammer the door; at least 500 ms. */
+function clampPoll(ms: number | undefined): number {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return DEFAULT_POLL_MS;
+  return Math.max(MIN_POLL_MS, ms);
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -165,7 +185,7 @@ export async function runAiTask<TResult = unknown>(
   if (!task) throw new Error('runAiTask: task is required');
 
   const base = options.apiUrl.replace(/\/+$/, '');
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs = clampTimeout(options.timeoutMs);
   const deadline = Date.now() + timeoutMs;
   const remaining = () => Math.min(REQUEST_TIMEOUT_MS, deadline - Date.now());
   const log = (...args: unknown[]) => {
@@ -201,7 +221,7 @@ export async function runAiTask<TResult = unknown>(
   log('queued', jobId);
 
   // ── Poll ──
-  let wait = options.pollMs ?? DEFAULT_POLL_MS;
+  let wait = clampPoll(options.pollMs);
   let lastProblem: AiTaskError | null = null;
   const pollUrl = `${base}${AI_RUN_PATH}?job_id=${encodeURIComponent(jobId)}`;
 

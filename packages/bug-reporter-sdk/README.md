@@ -217,7 +217,7 @@ const out = await runAiTask({
   payload: { question: '…' },         // the task's input object
   apiKey: process.env.NEXT_PUBLIC_BUG_REPORTER_API_KEY!,
   apiUrl: process.env.NEXT_PUBLIC_BUG_REPORTER_API_URL!,
-  // optional: timeoutMs (default 180000), pollMs (default 2500, grows to 15 s),
+  // optional: timeoutMs (default 180000, held to 1 s..15 min), pollMs (default 2500, min 500, grows to 15 s),
   //           dedupe_key (same key → same job), debug
 });
 

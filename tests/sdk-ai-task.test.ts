@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { runAiTask } from '@/packages/bug-reporter-sdk/src/api/ai';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { runAiTask, type RunAiTaskOptions } from '@/packages/bug-reporter-sdk/src/api/ai';
 
 // The SDK's AI helper against a mocked AI door. Response bodies mirror what
 // app/api/v1/public/ai/run/route.ts and lib/middleware/rate-limit.ts send.
@@ -26,9 +26,21 @@ function mockFetch(...responses: Array<() => Response>) {
   return fn;
 }
 
+// Fake timers (and Date): the helper's waits are real seconds, the tests are not.
+beforeEach(() => {
+  vi.useFakeTimers();
+});
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
+
+/** Start a run and fast-forward every timer until it settles. */
+async function settle(opts: Partial<RunAiTaskOptions> = {}) {
+  const pending = runAiTask({ ...BASE, ...opts });
+  await vi.runAllTimersAsync();
+  return pending;
+}
 
 describe('runAiTask', () => {
   it('posts the task, polls until done, and returns the result', async () => {
@@ -39,7 +51,7 @@ describe('runAiTask', () => {
       () => poll({ status: 'done', result: { reply: 'hello' } })
     );
 
-    const out = await runAiTask({ ...BASE, payload: { q: 'hi' }, pollMs: 1 });
+    const out = await settle({ payload: { q: 'hi' } });
 
     expect(out).toEqual({ status: 'done', result: { reply: 'hello' }, error: null, job_id: JOB });
     expect(fetchMock).toHaveBeenCalledTimes(4);
@@ -58,7 +70,7 @@ describe('runAiTask', () => {
   it('returns a failed job as status error with the job message', async () => {
     mockFetch(queued, () => poll({ status: 'error', error: 'model refused the input' }));
 
-    const out = await runAiTask({ ...BASE, pollMs: 1 });
+    const out = await settle();
 
     expect(out).toEqual({
       status: 'error',
@@ -75,13 +87,13 @@ describe('runAiTask', () => {
     vi.stubGlobal('fetch', fn);
 
     const started = Date.now();
-    const out = await runAiTask({ ...BASE, pollMs: 5, timeoutMs: 60 });
+    const out = await settle({ timeoutMs: 5_000 });
 
     expect(out.status).toBe('timeout');
     expect(out.result).toBeNull();
     expect(out.error?.code).toBe('timeout');
     expect(out.job_id).toBe(JOB);
-    expect(Date.now() - started).toBeLessThan(1000);
+    expect(Date.now() - started).toBe(5_000);
     expect(fn.mock.calls.length).toBeGreaterThan(1);
   });
 
@@ -90,7 +102,7 @@ describe('runAiTask', () => {
       refused(403, 'ai_not_enabled', 'AI is not switched on for this app. Ask the platform admin to enable it.')
     );
 
-    const out = await runAiTask({ ...BASE, pollMs: 1 });
+    const out = await settle();
 
     expect(out).toEqual({
       status: 'rejected',
@@ -110,7 +122,7 @@ describe('runAiTask', () => {
       refused(403, 'task_not_permitted', 'Task "leak.coach" is not in this app\'s approved menu. Approved: (none yet)')
     );
 
-    const out = await runAiTask({ ...BASE, pollMs: 1 });
+    const out = await settle();
 
     expect(out.status).toBe('rejected');
     expect(out.job_id).toBeNull();
@@ -129,7 +141,7 @@ describe('runAiTask', () => {
       )
     );
 
-    const out = await runAiTask({ ...BASE, pollMs: 1 });
+    const out = await settle();
 
     expect(out.status).toBe('rejected');
     expect(out.error).toEqual({
@@ -148,10 +160,42 @@ describe('runAiTask', () => {
       () => poll({ status: 'done', result: 'ok' })
     );
 
-    const out = await runAiTask({ ...BASE, pollMs: 1 });
+    const out = await settle();
 
     expect(out.status).toBe('done');
     expect(out.result).toBe('ok');
+  });
+
+  it.each([Infinity, NaN])('treats timeoutMs %s as the 3-minute default, not forever', async (bad) => {
+    const fn = vi.fn(async (_url: string, init: RequestInit) =>
+      init.method === 'POST' ? queued() : poll({ status: 'running', retry_after: 3 })
+    );
+    vi.stubGlobal('fetch', fn);
+
+    const started = Date.now();
+    const out = await settle({ timeoutMs: bad });
+
+    expect(out.status).toBe('timeout');
+    expect(out.job_id).toBe(JOB);
+    expect(Date.now() - started).toBe(180_000);
+    // 2.5 s growing 1.5x to a 15 s cap: about 20 polls in 3 minutes, not thousands.
+    expect(fn.mock.calls.length).toBeLessThan(30);
+  });
+
+  it('holds pollMs 0 to at least 500 ms between calls', async () => {
+    const at: number[] = [];
+    const fn = vi.fn(async (_url: string, init: RequestInit) => {
+      at.push(Date.now());
+      return init.method === 'POST' ? queued() : poll({ status: 'running', retry_after: 3 });
+    });
+    vi.stubGlobal('fetch', fn);
+
+    const out = await settle({ pollMs: 0, timeoutMs: 2_000 });
+
+    expect(out.status).toBe('timeout');
+    expect(at.length).toBeGreaterThan(1);
+    expect(at[1] - at[0]).toBe(500);
+    for (let i = 1; i < at.length; i++) expect(at[i] - at[i - 1]).toBeGreaterThanOrEqual(500);
   });
 
   it('throws on a wiring mistake (no api key)', async () => {
