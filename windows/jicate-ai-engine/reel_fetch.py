@@ -31,7 +31,7 @@ for faster-whisper.
 
 Prints ONE JSON object on stdout (ASCII-escaped):
     fetched:   {"fetched": true, "caption", "duration_s", "uploader",
-                "frames": [{"index", "t", "path", "bytes"}],
+                "frames": [{"index", "t", "path", "bytes", "thumb", "thumb_bytes"}],
                 "audio": {"path", "seconds", "cut"} | null, "detail": null}
     not:       {"fetched": false, "detail": "<code>"}   (code below)
 Exit 0 either way: a reel that cannot be fetched is an answer, not a crash.
@@ -58,6 +58,9 @@ MAX_BYTES = 50 * 1024 * 1024
 MAX_HEIGHT = 1280          # a 720x1280 file is plenty for 4 frames
 FRAMES = 4
 FRAME_WIDTH = 720          # frames are scaled down to this width at most
+FRAME_QUALITY = 10         # JPEG quantiser, 2 best .. 31 smallest (ffmpeg -q:v)
+THUMB_WIDTH = 360          # the cover sent back to the app
+THUMB_QUALITY = 12
 AUDIO_SECONDS = 90         # transcribe.py takes at most 95 s
 AUDIO_RATE = 16000
 CAPTION_MAX = 4000
@@ -179,9 +182,19 @@ def frame_times(duration, n=FRAMES):
     return [round(d * (2 * i + 1) / (2 * n), 2) for i in range(n)]
 
 
+class _Silent:
+    """yt-dlp's messages go nowhere: an error names the reel's id, and the drain logs a crashed script's stderr."""
+
+    def debug(self, msg):
+        pass
+
+    info = warning = error = debug
+
+
 def ydl_options(out_dir):
-    """yt-dlp options: Instagram only, no cookies, no login, no cache, no config files."""
+    """yt-dlp options: Instagram only, no cookies, no login, no cache, no config files, silent."""
     return {
+        "logger": _Silent(),
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
@@ -240,10 +253,29 @@ def ydl_download(info, format_id, out_dir, name):
     return path
 
 
-def cut_frames(video_path, times, out_dir):
-    """JPEG frames at the given times, scaled to FRAME_WIDTH at most. [] when none decode."""
+def _jpeg(frame, width, quality):
+    """One decoded frame as JPEG bytes, scaled to `width` at most (even sizes). quality: 2 best .. 31 smallest."""
     from fractions import Fraction
 
+    import av
+
+    w = min(width, frame.width)
+    h = max(2, int(round(frame.height * w / frame.width / 2)) * 2)
+    w = max(2, w - (w % 2))
+    small = frame.reformat(width=w, height=h, format="yuvj420p")
+    enc = av.CodecContext.create("mjpeg", "w")
+    enc.width, enc.height, enc.pix_fmt = w, h, "yuvj420p"
+    enc.time_base = Fraction(1, 25)
+    enc.qmin = enc.qmax = quality
+    return b"".join(bytes(p) for p in enc.encode(small)) + b"".join(bytes(p) for p in enc.encode(None))
+
+
+def cut_frames(video_path, times, out_dir):
+    """
+    JPEG frames at the given times: frame-<i>.jpg (FRAME_WIDTH, for Claude to
+    read shop boards) and thumb-<i>.jpg (THUMB_WIDTH, small enough to send back
+    to the app as the cover). [] when none decode.
+    """
     import av
 
     frames = []
@@ -252,7 +284,7 @@ def cut_frames(video_path, times, out_dir):
         if not streams:
             return []
         stream = streams[0]
-        for i, t in enumerate(times):
+        for t in times:
             try:
                 box.seek(int(t / stream.time_base) if stream.time_base else 0, stream=stream, any_frame=False, backward=True)
                 frame = None
@@ -262,20 +294,19 @@ def cut_frames(video_path, times, out_dir):
                         break
                 if frame is None:
                     continue
-                w = min(FRAME_WIDTH, frame.width)
-                h = max(2, int(round(frame.height * w / frame.width / 2)) * 2)
-                w = max(2, w - (w % 2))
-                small = frame.reformat(width=w, height=h, format="yuvj420p")
-                enc = av.CodecContext.create("mjpeg", "w")
-                enc.width, enc.height, enc.pix_fmt = w, h, "yuvj420p"
-                enc.time_base = Fraction(1, 25)
-                data = b"".join(bytes(p) for p in enc.encode(small)) + b"".join(bytes(p) for p in enc.encode(None))
+                data = _jpeg(frame, FRAME_WIDTH, FRAME_QUALITY)
+                thumb = _jpeg(frame, THUMB_WIDTH, THUMB_QUALITY)
                 if not data:
                     continue
-                path = os.path.join(out_dir, f"frame-{len(frames)}.jpg")
+                n = len(frames)
+                path = os.path.join(out_dir, f"frame-{n}.jpg")
+                thumb_path = os.path.join(out_dir, f"thumb-{n}.jpg")
                 with open(path, "wb") as fh:
                     fh.write(data)
-                frames.append({"index": len(frames), "t": round(float(t), 2), "path": path, "bytes": len(data)})
+                with open(thumb_path, "wb") as fh:
+                    fh.write(thumb)
+                frames.append({"index": n, "t": round(float(t), 2), "path": path, "bytes": len(data),
+                               "thumb": thumb_path, "thumb_bytes": len(thumb)})
             except Exception:  # noqa: BLE001 - one bad moment must not lose the others
                 continue
     return frames

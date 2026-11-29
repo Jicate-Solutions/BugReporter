@@ -690,15 +690,22 @@ async function runWithAccounts(job, choice, blocks = [], { noDefault = false } =
 // ── reel by link (spotted.reel_from_link) ────────────────────────────────────
 
 export const REEL_KIND = 'reel';
-export const REEL_DAILY_MAX = Number(process.env.REEL_DAILY_MAX || 30);
+// The Director's cap is 30. REEL_DAILY_MAX in the box env may only LOWER it;
+// junk or anything above 30 reads as 30.
+const REEL_CAP = 30;
+const reelMaxEnv = Number(process.env.REEL_DAILY_MAX);
+export const REEL_DAILY_MAX = Number.isInteger(reelMaxEnv) && reelMaxEnv >= 0 && reelMaxEnv < REEL_CAP ? reelMaxEnv : REEL_CAP;
 const REEL_COUNT_FILE = process.env.REEL_COUNT_FILE || resolve(HERE, 'reel-fetches.json');
 // Each step has its own cap, all inside the task's 600 s (the server puts a
 // running job back in the queue only after 2 x 600 + 60 s).
 export const REEL_FETCH_TIMEOUT_MS = 150_000;
 export const REEL_STT_TIMEOUT_MS = 180_000;
 export const REEL_CLAUDE_MIN_MS = 60_000;
-// The cover picture sent back to the app (the chosen frame), when small enough.
-export const REEL_COVER_MAX_BYTES = 150 * 1024;
+// The cover sent back to the app (the chosen frame's small copy, thumb-<i>.jpg),
+// only when small enough; and the whole answer stays under the complete
+// route's 200,000-character limit (REEL_ANSWER_MAX_CHARS), else the cover is dropped.
+export const REEL_COVER_MAX_BYTES = 100 * 1024;
+export const REEL_ANSWER_MAX_CHARS = 190_000;
 export const REEL_UPLOAD_REASON = 'please upload this reel';
 const REEL_HOSTS = new Set(['instagram.com', 'www.instagram.com', 'm.instagram.com']);
 const REEL_PATH_RE = /^\/(reel|reels|p)\/([A-Za-z0-9_-]{5,64})\/?$/;
@@ -792,11 +799,11 @@ export function composeReelAnswer(model, fetched, voice, { readImpl = readFileSy
   let cover = null;
   if (idx !== null) {
     try {
-      const buf = readImpl(frames[idx].path);
+      const buf = readImpl(frames[idx].thumb);
       if (buf.length <= coverMax && sniffImageType(buf) === 'image/jpeg') cover = buf.toString('base64');
     } catch { /* no cover */ }
   }
-  return {
+  const answer = {
     fetched: true,
     places: Array.isArray(model.places) ? model.places : [],
     none_reason: typeof model.none_reason === 'string' ? model.none_reason : null,
@@ -810,6 +817,8 @@ export function composeReelAnswer(model, fetched, voice, { readImpl = readFileSy
       ? { text: voice.text ?? '', language: voice.language ?? null, engine: voice.engine ?? null, cut_at_90s: Boolean(fetched.audio?.cut) }
       : null,
   };
+  if (answer.cover_jpeg_base64 && JSON.stringify(answer).length > REEL_ANSWER_MAX_CHARS) answer.cover_jpeg_base64 = null;
+  return answer;
 }
 
 /** A path the fetch script reported, only if it sits inside this job's folder. */
@@ -851,7 +860,7 @@ export async function runReelJob(job, account, jobDir, deps = {}) {
     return done(reelNotFetched(fetched?.detail));
   }
   const frames = (Array.isArray(fetched.frames) ? fetched.frames : [])
-    .map((f) => ({ ...f, path: insideJob(jobDir, f?.path) }))
+    .map((f) => ({ ...f, path: insideJob(jobDir, f?.path), thumb: insideJob(jobDir, f?.thumb) }))
     .filter((f) => f.path)
     .slice(0, 4);
   fetched.frames = frames;
@@ -954,7 +963,9 @@ async function drainOnce() {
     // (the server gives up after 3 attempts).
     await post('/api/internal/ai-engine/complete', {
       job_id: job.job_id, error: msg, retry: e?.retry !== false,
-      rate_limited: Boolean(e?.rateLimited),
+      // A reel job is never refunded for a limit: every new try fetches the
+      // reel again, so it keeps the usual 3 tries (3 fetches) at most.
+      rate_limited: Boolean(e?.rateLimited) && kind !== REEL_KIND,
       usage: { ...(e?.usage || {}), ...(e?.account ? { account: e.account } : {}), duration_ms: Date.now() - started },
     }).catch((e2) => logErr(`release failed: ${String(e2?.message || e2).slice(0, 200)}`));
     return { worked: true, rateLimited: Boolean(e?.rateLimited) };

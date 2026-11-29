@@ -9,7 +9,8 @@
 --   1. Box 2 has the new drain, reel_fetch.py and the pinned yt-dlp
 --      (windows/jicate-ai-engine/REEL-FROM-LINK.md), and
 --      SELFTEST=reel passed on one public reel (unknown U3: Instagram answers
---      Box 2 without a sign-in).
+--      Box 2 without a sign-in), and SELFTEST=image passed on Box 2 (unknown
+--      U1 from #107: the frames go to Claude as pictures).
 --   2. SWITCH-ON RULE (as for every non-claude kind): every live worker shows a
 --      non-NULL ai_runners.kinds, so no old drain can take a 'reel' job.
 --   3. Only the Spotted app lists the task in its settings.ai.allowed_tasks.

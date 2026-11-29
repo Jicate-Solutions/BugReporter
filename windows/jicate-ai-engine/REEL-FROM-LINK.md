@@ -21,6 +21,9 @@ written "Ba Da Bom").
 | 30 real fetches per India day on the box, retries included | drain, `reel-fetches.json` next to the drain |
 | Reel at most 180 s and 50 MB (checked from metadata before download, again on the file); media only from `*.cdninstagram.com` / `*.fbcdn.net` | reel_fetch.py |
 | Time: fetch 150 s, voice-over 180 s, Claude the rest of 600 s | drain |
+| A Claude limit hit is NOT refunded for this task (each try fetches again), so one reel costs at most 3 fetches | drain |
+| Cover sent back: the chosen frame's 360 px copy, at most 100 KB, dropped if the answer would pass 190,000 characters | drain |
+| yt-dlp prints nothing (silent logger); the drain logs counts and short codes only, never the link or the caption | reel_fetch.py + drain |
 | Temp files: one per-job folder, deleted in a `finally`; the video is deleted as soon as frames and sound are cut | drain + reel_fetch.py |
 | Can't fetch (login wall, private, removed, too long, too big, crash) = answer `{fetched:false, reason:"please upload this reel", detail}`, no retry | drain |
 | Switched off at first; only an app whose `settings.ai.allowed_tasks` lists it | migration + door |
@@ -42,6 +45,8 @@ written "Ba Da Bom").
    It prints counts only, never the link or the caption, and uses one of the day's 30 fetches.
    If it says `fetched=false detail=login_required`, Instagram is refusing Box 2
    without a sign-in: stop there (the limit says never sign in).
+   The frames go to Claude as pictures, so this task also needs unknown U1 from
+   #107 proven on Box 2: `SELFTEST=image node jicate-ai-drain.mjs` must answer "red".
 6. **Tower database** (needs his word): apply `supabase/migrations/20261129_spotted_reel_from_link.sql`
    (one new row, switched off). Then add `spotted.reel_from_link` to the Spotted
    app's `settings.ai.allowed_tasks` only.

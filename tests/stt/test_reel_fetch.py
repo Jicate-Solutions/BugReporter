@@ -89,6 +89,7 @@ class LinkTests(unittest.TestCase):
         self.assertNotIn("username", o)
         self.assertNotIn("password", o)
         self.assertEqual(o["max_filesize"], r.MAX_BYTES)
+        self.assertIsNotNone(o["logger"])  # yt-dlp prints nothing, not even the reel's id
 
 
 class FormatTests(unittest.TestCase):

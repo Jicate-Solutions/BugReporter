@@ -275,6 +275,10 @@ describe('drain: reel link and daily count', () => {
     store.f = 'not json';
     expect(drain.takeReelFetch({ ...io, now: day1, cap: 3 })).toBe(true);
     expect(drain.REEL_DAILY_MAX).toBe(30);
+    // The box env may only lower the cap (checked in the source: the value is read once at import).
+    const src = readFileSync(join(ROOT, 'windows', 'jicate-ai-engine', 'jicate-ai-drain.mjs'), 'utf8');
+    expect(src).toMatch(/reelMaxEnv >= 0 && reelMaxEnv < REEL_CAP \? reelMaxEnv : REEL_CAP/);
+    expect(src).toMatch(/rate_limited: Boolean\(e\?\.rateLimited\) && kind !== REEL_KIND/);
   });
 
   it('reelPrompt fences the found data and strips tags that could close a block', () => {
@@ -290,7 +294,7 @@ describe('drain: reel link and daily count', () => {
   it('composeReelAnswer keeps reel_places shape, adds conflicts, frame times and a small cover', () => {
     const fetched = {
       caption: 'Ba Da Bom', duration_s: 40, audio: { cut: false },
-      frames: [0, 1, 2, 3].map((i) => ({ index: i, t: 5 + 10 * i, path: `/job/frame-${i}.jpg` }))
+      frames: [0, 1, 2, 3].map((i) => ({ index: i, t: 5 + 10 * i, path: `/job/frame-${i}.jpg`, thumb: `/job/thumb-${i}.jpg` }))
     };
     const model = {
       places: [{ name: 'Ba Da Bom', area: 'Anna Nagar', city: 'Chennai', cuisine: 'bakery', must_try: ['bun butter jam'], one_line: 'x', confidence: 0.7 }],
@@ -298,7 +302,7 @@ describe('drain: reel link and daily count', () => {
       name_conflicts: [{ heard: 'Butterbomb', written: 'Ba Da Bom', written_in: 'caption+frame', used: 'Ba Da Bom' }]
     };
     const out = drain.composeReelAnswer(model, fetched, { text: 'butterbomb is the best', language: 'en', engine: 'sarvam' },
-      { readImpl: (p: string) => { expect(p).toBe('/job/frame-2.jpg'); return JPEG; } });
+      { readImpl: (p: string) => { expect(p).toBe('/job/thumb-2.jpg'); return JPEG; } });
     expect(out).toMatchObject({
       fetched: true, places: model.places, none_reason: null, best_frame_index: 2, name_conflicts: model.name_conflicts,
       frames: [{ index: 0, t: 5 }, { index: 1, t: 15 }, { index: 2, t: 25 }, { index: 3, t: 35 }],
@@ -307,8 +311,13 @@ describe('drain: reel link and daily count', () => {
     });
     const odd = drain.composeReelAnswer({ places: 'x', best_frame_index: 9 }, { frames: [] }, null, { readImpl: () => JPEG });
     expect(odd).toMatchObject({ places: [], best_frame_index: null, name_conflicts: [], cover_jpeg_base64: null, voiceover: null });
-    const big = drain.composeReelAnswer({ best_frame_index: 0 }, fetched, null, { readImpl: () => Buffer.concat([JPEG, Buffer.alloc(200_000)]) });
+    const big = drain.composeReelAnswer({ best_frame_index: 0 }, fetched, null, { readImpl: () => Buffer.concat([JPEG, Buffer.alloc(drain.REEL_COVER_MAX_BYTES)]) });
     expect(big.cover_jpeg_base64).toBeNull();
+    // A cover that fits on its own but pushes the answer past the complete route's limit is dropped too.
+    const long = drain.composeReelAnswer({ best_frame_index: 0 }, { ...fetched, caption: 'x'.repeat(150_000) }, null,
+      { readImpl: () => Buffer.concat([JPEG, Buffer.alloc(90_000)]) });
+    expect(long.cover_jpeg_base64).toBeNull();
+    expect(JSON.stringify(long).length).toBeLessThanOrEqual(200_000);
   });
 
   it('the drain knows the reel kind, with the same venv as stt', () => {
@@ -327,9 +336,10 @@ describe('drain: runReelJob', () => {
   function fakes(dir: string, over: Record<string, unknown> = {}) {
     const calls: Array<Record<string, any>> = [];
     writeFileSync(join(dir, 'frame-0.jpg'), JPEG);
+    writeFileSync(join(dir, 'thumb-0.jpg'), JPEG);
     writeFileSync(join(dir, 'voice.wav'), 'RIFF');
     const fetchOut = { fetched: true, caption: 'Ba Da Bom, Anna Nagar', duration_s: 30,
-      frames: [{ index: 0, t: 3.75, path: join(dir, 'frame-0.jpg') }, { index: 1, t: 9, path: '/etc/passwd' }],
+      frames: [{ index: 0, t: 3.75, path: join(dir, 'frame-0.jpg'), thumb: join(dir, 'thumb-0.jpg') }, { index: 1, t: 9, path: '/etc/passwd' }],
       audio: { path: join(dir, 'voice.wav'), seconds: 30, cut: false } };
     const deps = {
       takeReelFetch: () => true,
