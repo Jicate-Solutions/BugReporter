@@ -223,6 +223,10 @@ export default async function AiCockpitPage({
             ·{' '}
             <Link href={`/org/${slug}/ai/routines`} className="underline">
               AI Routines
+            </Link>{' '}
+            ·{' '}
+            <Link href={`/org/${slug}/ai/bug-fixer`} className="underline">
+              Box 2 bug fixer
             </Link>
           </p>
         </CardContent>

@@ -43,6 +43,16 @@
  * It cannot touch the fee, the billing day or the note. Revoke by setting
  * revoked_at.
  *
+ * BUG FIXER tokens (2026-11-29): a runner whose name starts with "bugfix-" is
+ * the Box 2 bug fixer desk (windows/bug-fixer-desk). It opens ONLY
+ * /api/internal/bug-fixer/next and /report: it can take bugs of the apps on
+ * the bug_fixer_apps allowlist while that app is switched on, and record
+ * progress on them (an internal note, a draft PR link that must point at that
+ * app's own repo). It can never claim an AI job, answer one or fetch any key;
+ * the job routes refuse it (403). If it leaks, the holder can at worst read the
+ * text of the allowed app's new bugs and write wrong progress notes. Revoke by
+ * setting revoked_at.
+ *
  * - an X-API-Key header → 401. Application keys never drive the engine.
  * - missing or short token → 401. Unknown or revoked hash → 401.
  * - the runner name comes from the token's row, never from the request body.
@@ -74,27 +84,39 @@ export function isUsageRunner(runner: string): boolean {
   return runner.startsWith(USAGE_PREFIX);
 }
 
-type RunnerKind = 'worker' | 'lane' | 'usage';
+/** Runner names with this prefix are Box 2 bug fixer desk tokens (see above). */
+export const BUGFIX_PREFIX = 'bugfix-';
+
+export function isBugFixRunner(runner: string): boolean {
+  return runner.startsWith(BUGFIX_PREFIX);
+}
+
+type RunnerKind = 'worker' | 'lane' | 'usage' | 'bugfix';
 
 function kindOf(runner: string): RunnerKind {
-  return isLaneRunner(runner) ? 'lane' : isUsageRunner(runner) ? 'usage' : 'worker';
+  if (isLaneRunner(runner)) return 'lane';
+  if (isUsageRunner(runner)) return 'usage';
+  if (isBugFixRunner(runner)) return 'bugfix';
+  return 'worker';
 }
 
 const WRONG_KIND: Record<RunnerKind, { code: string; message: string }> = {
   worker: { code: 'LANE_TOKEN_NOT_ACCEPTED', message: 'A max-lane token cannot use the job routes.' },
   lane: { code: 'NOT_A_LANE_TOKEN', message: 'Only a max-lane token may use this route.' },
-  usage: { code: 'NOT_A_USAGE_TOKEN', message: 'Only a Mac usage token may use this route.' }
+  usage: { code: 'NOT_A_USAGE_TOKEN', message: 'Only a Mac usage token may use this route.' },
+  bugfix: { code: 'NOT_A_BUGFIX_TOKEN', message: 'Only a bug fixer desk token may use this route.' }
 };
 
 /**
  * opts.lane: true only on /lane-key. opts.usage: true only on /usage-reading.
- * Without either, only a worker token passes, so a lane or Mac usage token can
- * never claim, answer or fetch a key through the job routes.
+ * opts.bugfix: true only on the bug fixer routes. Without any, only a worker
+ * token passes, so a lane, Mac usage or bug fixer token can never claim,
+ * answer or fetch a key through the job routes.
  */
 export async function checkEngineRunnerAuth(
   request: Request,
   admin: SupabaseClient,
-  opts: { lane?: boolean; usage?: boolean } = {}
+  opts: { lane?: boolean; usage?: boolean; bugfix?: boolean } = {}
 ): Promise<RunnerAuth> {
   if (request.headers.get('x-api-key')) {
     return {
@@ -132,13 +154,15 @@ export async function checkEngineRunnerAuth(
   }
   if (!data) return { ok: false, response: fail('UNAUTHORIZED', 'Unauthorized.', 401) };
   const runner = (data as { runner: string }).runner;
-  const want: RunnerKind = opts.lane ? 'lane' : opts.usage ? 'usage' : 'worker';
+  const want: RunnerKind = opts.lane ? 'lane' : opts.usage ? 'usage' : opts.bugfix ? 'bugfix' : 'worker';
   const kind = kindOf(runner);
   if (kind !== want) {
     const why =
       want === 'worker' && kind === 'usage'
         ? { code: 'USAGE_TOKEN_NOT_ACCEPTED', message: 'A Mac usage token cannot use the job routes.' }
-        : WRONG_KIND[want];
+        : want === 'worker' && kind === 'bugfix'
+          ? { code: 'BUGFIX_TOKEN_NOT_ACCEPTED', message: 'A bug fixer desk token cannot use the job routes.' }
+          : WRONG_KIND[want];
     return { ok: false, response: fail(why.code, why.message, 403) };
   }
   return { ok: true, runner };
