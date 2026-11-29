@@ -59,6 +59,17 @@
 // refuses the images, the job fails at once with IMAGE_INPUT_REFUSED (no retry).
 // Links are signed: they are never logged and never put in the prompt.
 //
+// SCRIPT KINDS (spotted plan PR-B, 29 Nov 2026): a task whose runner_kind is
+// not 'claude' runs a named local script instead of Claude. The names live in
+// SCRIPT_KINDS below, never in the database: 'stt' runs transcribe.py
+// (faster-whisper; Sarvam for unsure Tamil when SARVAM_API_KEY is in this
+// box's environment) with the whisper venv's python. The worker tells the
+// Control Tower which kinds it can run (`kinds` on every claim) and only gets
+// jobs of those kinds. KINDS=claude,stt (process env) overrides what it finds.
+// The script gets ONE argument, the job's input file (input.json in the
+// per-job temp folder: the payload without links, plus the downloaded media
+// paths), and prints ONE JSON object. Exit 3 = bad input (no retry).
+//
 // USAGE
 //   SELFTEST=1 node jicate-ai-drain.mjs  # one local "pong" through claude, no server
 //   SELFTEST=image node jicate-ai-drain.mjs  # one tiny red picture through claude (proves U1)
@@ -68,7 +79,7 @@
 // ============================================================================
 
 import { execFile } from 'node:child_process';
-import { readFileSync, mkdirSync, readdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, mkdirSync, readdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve, join } from 'node:path';
 import { tmpdir, hostname } from 'node:os';
@@ -348,6 +359,113 @@ export function claudeArgs(job, { images = false, noEffort = false } = {}) {
   return args;
 }
 
+// ── script kinds ─────────────────────────────────────────────────────────────
+
+const STT_DIR = 'C:\\jicate-ai\\stt';
+/**
+ * Named local scripts. A job can only pick a kind; the program and the script
+ * path come from here (or from this box's process env), never from a job.
+ * The venv path is not certain (the brief says C:\jicate-ai\stt\venv, the
+ * research found packages under C:\jicate-ai\stt itself), so both are tried.
+ */
+export const SCRIPT_KINDS = {
+  stt: {
+    python: [
+      process.env.STT_PYTHON,
+      `${STT_DIR}\\venv\\Scripts\\python.exe`,
+      `${STT_DIR}\\Scripts\\python.exe`,
+    ].filter(Boolean),
+    script: process.env.STT_SCRIPT || `${STT_DIR}\\transcribe.py`,
+  },
+};
+export const CLAUDE_KIND = 'claude';
+const KIND_RE = /^[a-z][a-z0-9_-]{1,30}$/;
+// Exit code a script uses for input it can never handle (no retry).
+export const SCRIPT_BAD_INPUT = 3;
+
+/** How to run one script kind on this box, or null when it is not installed here. */
+export function scriptFor(kind, { exists = existsSync, kinds = SCRIPT_KINDS } = {}) {
+  const k = Object.prototype.hasOwnProperty.call(kinds, kind) ? kinds[kind] : null;
+  if (!k) return null;
+  const python = k.python.find((p) => exists(p));
+  if (!python || !exists(k.script)) return null;
+  return { python, script: k.script };
+}
+
+/**
+ * The kinds this worker can run: always 'claude', plus every script kind whose
+ * program and script are both on this box. KINDS (comma list) overrides, but
+ * can only name kinds this file knows.
+ */
+export function detectKinds({ env = process.env, exists = existsSync, kinds = SCRIPT_KINDS } = {}) {
+  const known = [CLAUDE_KIND, ...Object.keys(kinds)];
+  if (env.KINDS) {
+    const asked = String(env.KINDS).split(',').map((x) => x.trim()).filter((x) => KIND_RE.test(x) && known.includes(x));
+    const ok = asked.filter((x) => x === CLAUDE_KIND || scriptFor(x, { exists, kinds }));
+    if (ok.length) return [...new Set(ok)];
+  }
+  return [CLAUDE_KIND, ...Object.keys(kinds).filter((x) => scriptFor(x, { exists, kinds }))];
+}
+
+/** The script's environment: this box's, minus every Claude / Tower secret. */
+export function scriptEnv(env = process.env) {
+  const out = { ...env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' };
+  for (const key of Object.keys(out)) {
+    if (/^(CLAUDE_CODE_OAUTH_TOKEN|JICATE_AI_RUNNER_TOKEN|ANTHROPIC_.*)$/i.test(key)) delete out[key];
+  }
+  return out;
+}
+
+/** The script's answer: the last line of stdout that is a JSON object, as a JSON string. */
+export function parseScriptOutput(stdout) {
+  const lines = String(stdout ?? '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean).reverse();
+  for (const line of lines) {
+    if (!line.startsWith('{')) continue;
+    try {
+      const o = JSON.parse(line);
+      if (o && typeof o === 'object' && !Array.isArray(o)) return JSON.stringify(o);
+    } catch { /* keep looking */ }
+  }
+  throw new RunError('script printed no JSON object', { retry: true });
+}
+
+/**
+ * Run one script job. Writes input.json into the job folder and runs
+ * `<python> <script> <input.json>` with an argument list (no shell). Returns
+ * { answer, usage } like runClaude; usage.model_id is the script's `engine`.
+ */
+export async function runScript(job, files, jobDir, { execImpl = execFile, exists = existsSync } = {}) {
+  const how = scriptFor(job.runner_kind, { exists });
+  if (!how) throw new RunError(`kind ${job.runner_kind} is not installed on this box`, { retry: true });
+  const inputPath = join(jobDir, 'input.json');
+  writeFileSync(inputPath, JSON.stringify({
+    job_type: job.job_type,
+    input: job.input && typeof job.input === 'object' ? job.input : {},
+    media: files.map((f) => ({ index: f.index, kind: f.kind, path: f.path, bytes: f.bytes, content_type: f.contentType })),
+  }));
+  const timeout = Math.max(10_000, Number(job.timeout_ms) || 120_000);
+  return new Promise((resolvePromise, reject) => {
+    execImpl(
+      how.python, [how.script, inputPath],
+      { cwd: jobDir, env: scriptEnv(), timeout, maxBuffer: 16 * 1024 * 1024, killSignal: 'SIGKILL', windowsHide: true },
+      (err, stdout, stderr) => {
+        if (err && err.killed) return reject(new RunError(`script timed out after ${timeout} ms`, { retry: true }));
+        if (err) {
+          const why = redactReason(String(stderr || err.message || '').split(/\r?\n/).filter(Boolean).slice(-3).join(' '));
+          return reject(new RunError(`script failed (exit ${err.code}): ${why}`, { retry: err.code !== SCRIPT_BAD_INPUT }));
+        }
+        try {
+          const answer = parseScriptOutput(stdout);
+          const engine = JSON.parse(answer).engine;
+          resolvePromise({ answer, usage: { model_id: typeof engine === 'string' ? engine.slice(0, 100) : job.runner_kind } });
+        } catch (e) {
+          reject(e);
+        }
+      },
+    );
+  });
+}
+
 /**
  * One headless Claude call on the Max seat. No tools, no MCP, no hooks, no
  * skills, no transcript on disk. Returns { answer, usage }.
@@ -485,19 +603,33 @@ async function runWithAccounts(job, choice, blocks = []) {
 }
 
 async function drainOnce() {
-  const { job, account } = await post('/api/internal/ai-engine/claim', { accounts: listAccounts(), host: hostname() });
+  const kinds = detectKinds();
+  const { job, account } = await post('/api/internal/ai-engine/claim', { accounts: listAccounts(), host: hostname(), kinds });
   if (Array.isArray(account?.central)) {
     centralLabels = account.central.filter((l) => LABEL_RE.test(l));
     for (const l of keyCache.keys()) if (!centralLabels.includes(l)) keyCache.delete(l); // key removed in the Tower
   }
   if (!job) return { worked: false };
 
+  const kind = typeof job.runner_kind === 'string' ? job.runner_kind : CLAUDE_KIND;
+  const isScript = kind !== CLAUDE_KIND;
   // Log ids only - never the payload or the answer.
-  log(`claimed ${job.job_id} ${job.job_type} attempt=${job.attempts} model=${job.model} effort=${job.effort || 'default'} account=${account?.use || 'default'}`);
+  log(`claimed ${job.job_id} ${job.job_type} attempt=${job.attempts} kind=${kind} model=${job.model} effort=${job.effort || 'default'} account=${isScript ? 'n/a' : account?.use || 'default'}`);
   const started = Date.now();
-  // Per-job temp folder for media; deleted in the finally below, whatever happens.
+  // Per-job temp folder for media and a script's input file; deleted in the
+  // finally below, whatever happens.
   let jobDir = null;
   try {
+    if (isScript) {
+      jobDir = mkdtempSync(join(tmpdir(), 'jicate-ai-job-'));
+      const files = await downloadMedia(Array.isArray(job.media) ? job.media : [], jobDir);
+      const { answer, usage } = await runScript({ ...job, runner_kind: kind }, files, jobDir);
+      const done = await post('/api/internal/ai-engine/complete', {
+        job_id: job.job_id, answer, usage: { ...usage, duration_ms: Date.now() - started },
+      });
+      log(`DONE ${job.job_id} status=${done?.status} in ${Date.now() - started}ms type=${job.job_type} kind=${kind} engine=${usage.model_id}`);
+      return { worked: true };
+    }
     let blocks = [];
     if (Array.isArray(job.media) && job.media.length) {
       jobDir = mkdtempSync(join(tmpdir(), 'jicate-ai-job-'));
@@ -563,7 +695,7 @@ async function selftest() {
 
 async function main() {
   if (SELFTEST) return selftest();
-  log(`start runner=${RUNNER} url=${BASE} idle=${IDLE_MS}ms oneshot=${ONESHOT} bin=${CLAUDE_BIN}`);
+  log(`start runner=${RUNNER} url=${BASE} idle=${IDLE_MS}ms oneshot=${ONESHOT} bin=${CLAUDE_BIN} kinds=${detectKinds().join(',')}`);
   let netFails = 0;
   let limitHits = 0;
   let lastAlive = Date.now();

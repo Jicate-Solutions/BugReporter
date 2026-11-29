@@ -8,7 +8,8 @@
  *
  *   enqueue  → fn_ai_engine_enqueue   (public door, after its own gates)
  *   result   → fn_ai_engine_result    (public poll; NULL for another app's job)
- *   claim    → fn_ai_engine_claim     (runner route) + buildPrompt here
+ *   claim    → fn_ai_engine_claim_v2  (runner route, when the worker reports its kinds;
+ *              fn_ai_engine_claim for an old drain) + buildPrompt here
  *   complete → shapeResult here + fn_ai_engine_complete (runner route)
  *
  * The prompt is built HERE, not on the box, so changing a recipe never needs a
@@ -58,7 +59,19 @@ export interface ClaimedEngineJob {
    * job shape as before.
    */
   media?: Array<{ url: string; kind: MediaKind }>;
+  /**
+   * What runs the job: 'claude' (every task until 29 Nov 2026) or a script
+   * kind the drain knows by name (e.g. 'stt'). ai_tasks.runner_kind.
+   */
+  runner_kind: string;
+  /** Script kinds only: the payload without media, written to the script's input file. */
+  input?: Record<string, unknown>;
 }
+
+/** The kind every task had before runner_kind existed. */
+export const CLAUDE_KIND = 'claude';
+/** A kind name, as ai_tasks_runner_kind_check allows. */
+export const RUNNER_KIND_RE = /^[a-z][a-z0-9_-]{1,30}$/;
 
 /** The engine's task list (enabled or not). Returns [] on error, never throws. */
 export async function listEngineTasks(admin: SupabaseClient): Promise<EngineTask[]> {
@@ -178,24 +191,44 @@ export function buildPrompt(spec: EngineSpec, payload: unknown): string {
   ].join('\n');
 }
 
+/**
+ * Claim one job. `kinds` = what this worker can run (sent by the drain since
+ * 29 Nov 2026): uses fn_ai_engine_claim_v2, which only hands out jobs of those
+ * kinds. No `kinds` (an old drain) = the old fn_ai_engine_claim, unchanged.
+ * If the database does not have v2 yet (migration 20261129_ai_engine_runner_kinds
+ * not applied), a worker that can run Claude falls back to the old claim, where
+ * every task is a Claude task anyway; any other worker gets nothing.
+ */
 export async function claimEngineJob(
   admin: SupabaseClient,
-  runner: string
+  runner: string,
+  kinds?: string[]
 ): Promise<ClaimedEngineJob | null> {
-  const { data, error } = await admin.rpc('fn_ai_engine_claim', { p_runner: runner });
+  let { data, error } = kinds
+    ? await admin.rpc('fn_ai_engine_claim_v2', { p_runner: runner, p_kinds: kinds })
+    : await admin.rpc('fn_ai_engine_claim', { p_runner: runner });
+  if (kinds && error?.code === 'PGRST202') {
+    if (!kinds.includes(CLAUDE_KIND)) return null;
+    ({ data, error } = await admin.rpc('fn_ai_engine_claim', { p_runner: runner }));
+  }
   if (error) throw new Error(`claim failed: ${error.message}`);
   const envelope = data as {
     job: { id: string; job_type: string; app_slug?: string; attempts: number; payload: unknown } | null;
-    spec: EngineSpec | null;
+    spec: (EngineSpec & { runner_kind?: string }) | null;
   } | null;
   // The envelope is {job, spec}. Reading anything else (data[0].id, data.id)
   // makes a runner idle forever while looking healthy — the Max lane learned
   // that the hard way.
   if (!envelope?.job || !envelope.spec) return null;
   const { job, spec } = envelope;
-  // Effort is read fresh here rather than in the claim SQL, so the column can
-  // be added without replacing that function.
-  const { data: t } = await admin.from('ai_tasks').select('effort').eq('job_type', job.job_type).maybeSingle();
+  // Effort (and since 29 Nov runner_kind) are read fresh here rather than in
+  // the claim SQL, so a column can be added without replacing that function.
+  // select('*'): a column the database does not have yet reads as missing,
+  // instead of failing the whole read.
+  const { data: t } = await admin.from('ai_tasks').select('*').eq('job_type', job.job_type).maybeSingle();
+  const row = (t ?? null) as { effort?: string | null; runner_kind?: string | null } | null;
+  const kindRaw = spec.runner_kind ?? row?.runner_kind ?? CLAUDE_KIND;
+  const runner_kind = typeof kindRaw === 'string' && RUNNER_KIND_RE.test(kindRaw) ? kindRaw : CLAUDE_KIND;
   // Only a check job the Control Tower itself queued may choose its account.
   const pinLabel = (job.payload as { label?: unknown } | null)?.label;
   const account_pin =
@@ -205,7 +238,7 @@ export async function claimEngineJob(
   const media = mediaOf(job.payload);
   return {
     account_pin,
-    effort: (t as { effort: string | null } | null)?.effort ?? null,
+    effort: row?.effort ?? null,
     job_id: job.id,
     job_type: job.job_type,
     attempts: job.attempts,
@@ -213,7 +246,9 @@ export async function claimEngineJob(
     output_format: spec.output_format,
     timeout_ms: spec.timeout_seconds * 1000,
     prompt: buildPrompt(spec, job.payload),
-    ...(media.length ? { media } : {})
+    ...(media.length ? { media } : {}),
+    runner_kind,
+    ...(runner_kind !== CLAUDE_KIND ? { input: withoutMedia(job.payload) } : {})
   };
 }
 
