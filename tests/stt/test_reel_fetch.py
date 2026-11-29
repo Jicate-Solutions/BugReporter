@@ -31,7 +31,9 @@ class Fakes:
             "formats": [fmt("both")],
         }
         self.raise_extract = raise_extract
-        self.deps = {"extract": self.extract, "download": self.download, "frames": self.frames, "audio": self.audio}
+        self.length_s = 30.0
+        self.deps = {"extract": self.extract, "download": self.download, "frames": self.frames, "audio": self.audio,
+                     "length": self.length}
 
     def extract(self, url, out_dir):
         self.calls.append(("extract", url))
@@ -49,6 +51,10 @@ class Fakes:
     def frames(self, video, times, out_dir):
         self.calls.append(("frames", os.path.basename(video), times))
         return [{"index": i, "t": t, "path": os.path.join(out_dir, f"frame-{i}.jpg"), "bytes": 10} for i, t in enumerate(times)]
+
+    def length(self, path):
+        self.calls.append(("length", os.path.basename(path)))
+        return self.length_s
 
     def audio(self, path, out_dir):
         self.calls.append(("audio", os.path.basename(path)))
@@ -167,12 +173,33 @@ class RunTests(unittest.TestCase):
         self.assertEqual(out, {"fetched": False, "detail": "too_long"})
         self.assertFalse(any(c[0] == "download" for c in f.calls))
 
-    def test_unknown_length_is_refused_before_download(self):
-        for dur in (None, 0, "long"):
-            f = Fakes(info={"duration": dur, "formats": [fmt("both")]})
-            out, _ = run(f)
-            self.assertEqual(out, {"fetched": False, "detail": "unknown_length"})
-            self.assertFalse(any(c[0] == "download" for c in f.calls))
+    def test_no_stated_length_is_measured_on_the_file(self):
+        # What Instagram gave Box 2 on 29 Nov 2026: no duration, plain mp4 files
+        # with nothing stated, plus DASH picture-only and sound-only files.
+        info = {"duration": None, "description": "cap", "formats": [
+            fmt("dash-a", v="none", a="mp4a.40.5", h=None), fmt("1", v=None, a=None, h=None),
+            fmt("2", v=None, a=None, h=None), fmt("dash-v", v="vp09", a="none", h=1280)]}
+        f = Fakes(info=info)
+        out, left = run(f)
+        self.assertTrue(out["fetched"])
+        self.assertEqual(out["duration_s"], 30.0)
+        self.assertEqual([c[1] for c in f.calls if c[0] == "download"], ["1"])
+        self.assertIn(("length", "part0.mp4"), f.calls)
+        self.assertEqual(left, [])
+
+    def test_measured_too_long_or_unreadable_is_refused_and_deleted(self):
+        for length, detail in ((r.MAX_SECONDS + 1, "too_long"), (None, "unknown_length"), (0, "unknown_length")):
+            f = Fakes(info={"duration": None, "formats": [fmt("both")]})
+            f.length_s = length
+            out, left = run(f)
+            self.assertEqual(out, {"fetched": False, "detail": detail})
+            self.assertEqual(left, [])
+            self.assertFalse(any(c[0] == "frames" for c in f.calls))
+
+    def test_stated_length_is_not_measured_again(self):
+        f = Fakes()
+        run(f)
+        self.assertFalse(any(c[0] == "length" for c in f.calls))
 
     def test_download_has_a_size_hook_for_streams_without_a_length(self):
         src = open(r.__file__, encoding="utf-8").read()
