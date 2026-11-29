@@ -26,6 +26,10 @@
  * {url, kind: image|audio|video, mime?, bytes?}: https links on a host in the
  * app's settings.ai.media_hosts, at most 6 (lib/ai-engine/media.ts). Only
  * JICATE engine tasks take media; the drain downloads it (5 MB cap).
+ *
+ * spotted.reel_from_link (2026-11-29): payload.reel_url only, an instagram.com
+ * /reel/, /reels/ or /p/ link rebuilt from its shortcode, at most 30 a day
+ * across every app (429 daily_limit_reached). lib/ai-engine/reel-link.ts.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -47,6 +51,7 @@ import {
   AI_RUN_RATE_LIMIT
 } from '@/lib/middleware/rate-limit';
 import { checkMedia, mediaHostsFrom } from '@/lib/ai-engine/media';
+import { checkReelLinkJob, enqueueReelJob, REEL_LIMIT_MESSAGE, REEL_LINK_TASK } from '@/lib/ai-engine/reel-link';
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -189,10 +194,22 @@ export const POST = withApiKeyAuth(async (request: NextRequest, context) => {
     );
   }
 
+  // spotted.reel_from_link: an Instagram link only, rebuilt from its shortcode,
+  // and at most REEL_FETCH_DAILY_CAP a day (lib/ai-engine/reel-link.ts).
+  let payloadIn = payload as Record<string, unknown>;
+  let dedupe = dedupeKey;
+  const isReel = task === REEL_LINK_TASK && engineTask?.enabled === true;
+  if (isReel) {
+    const reel = checkReelLinkJob(payloadIn, { dedupeKey });
+    if (!reel.ok) return createApiErrorResponse(reel.code, reel.message, reel.status);
+    payloadIn = reel.payload;
+    dedupe = reel.dedupeKey;
+  }
+
   // Media by link (payload.media): https links on this app's own media hosts
   // only. Checked here; the drain enforces the real 5 MB cap while it downloads.
   const media = checkMedia(
-    (payload as Record<string, unknown>).media,
+    payloadIn.media,
     mediaHostsFrom(ai.media_hosts)
   );
   if (!media.ok) {
@@ -211,20 +228,27 @@ export const POST = withApiKeyAuth(async (request: NextRequest, context) => {
         400
       );
     }
-    (payload as Record<string, unknown>).media = media.media;
+    payloadIn.media = media.media;
   }
 
   // ── JICATE engine path (task switched ON there) ──
   if (engineTask?.enabled) {
     try {
-      const out = await enqueueEngineJob(createAdminClient(), {
-        jobType: task,
+      const app = {
         applicationId: context.application.id,
         appSlug: context.application.slug,
         organizationId: context.application.organization_id,
-        payload: payload as Record<string, unknown>,
-        dedupeKey
-      });
+        payload: payloadIn
+      };
+      const out = isReel
+        ? await enqueueReelJob(createAdminClient(), { ...app, dedupeKey: dedupe! })
+        : await enqueueEngineJob(createAdminClient(), { ...app, jobType: task, dedupeKey: dedupe });
+      if (!out.ok && out.error === 'daily_limit_reached') {
+        return createApiErrorResponse('daily_limit_reached', REEL_LIMIT_MESSAGE, 429);
+      }
+      if (!out.ok && out.error === 'cap_unavailable') {
+        return createApiErrorResponse('AI_UNAVAILABLE', 'The daily reel limit cannot be checked yet. Try again later.', 503);
+      }
       if (out.ok) {
         return createApiSuccessResponse(
           { job_id: out.job_id, status: 'queued', retry_after: out.interactive ? 3 : 30 },
