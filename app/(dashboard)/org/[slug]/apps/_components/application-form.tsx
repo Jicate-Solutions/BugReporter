@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
@@ -99,12 +99,15 @@ interface ApplicationFormProps {
   application?: Application;
   onSubmit: (values: ApplicationFormValues) => Promise<void>;
   submitLabel?: string;
+  /** Extra inputs shown just above the submit button (the Director's client value section). */
+  extraSection?: ReactNode;
 }
 
 export function ApplicationForm({
   application,
   onSubmit,
-  submitLabel = 'Create Application'
+  submitLabel = 'Create Application',
+  extraSection
 }: ApplicationFormProps) {
   // The tick-list below must offer the tasks MyJKKN actually allows, not a copy
   // that drifts. This component and both its parent pages are client
@@ -512,6 +515,8 @@ export function ApplicationForm({
             )}
           />
         )}
+
+        {extraSection}
 
         <Button
           type='submit'

@@ -7,6 +7,7 @@ import { AccessMessage, CONTACT_ADMIN } from '../../my-apps/_components/access-m
 import { AppSidebar } from '@/components/dashboard/app-sidebar';
 import { DashboardHeader } from '@/components/dashboard/header';
 import { SidebarInset, SidebarProvider } from '@/components/ui/sidebar';
+import { getClientValueAccess } from '@/lib/client-value/access';
 
 interface OrganizationLayoutProps {
   children: React.ReactNode;
@@ -42,10 +43,13 @@ export default async function OrganizationLayout({
     );
   }
 
+  // The Client value link exists only for the Director (decided here, on the server).
+  const showClientValue = (await getClientValueAccess(await createClient())).allowed;
+
   return (
     <OrganizationProvider slug={slug}>
       <SidebarProvider>
-        <AppSidebar orgSlug={slug} orgName={currentOrg.name} />
+        <AppSidebar orgSlug={slug} orgName={currentOrg.name} showClientValue={showClientValue} />
         <SidebarInset className="flex flex-col h-screen overflow-hidden">
           <DashboardHeader />
           <div className="flex-1 overflow-y-auto">
