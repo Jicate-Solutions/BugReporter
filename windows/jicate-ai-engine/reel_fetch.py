@@ -135,9 +135,12 @@ def _fits(f):
 
 
 def _video(f):
-    """Has picture. yt-dlp leaves vcodec None when Instagram does not say (its plain mp4 files)."""
-    v = f.get("vcodec")
-    return v != "none" and (isinstance(v, str) or bool(f.get("height") or f.get("width")))
+    """
+    Has picture, or may have. Instagram's plain mp4 files come with vcodec,
+    acodec AND height all unstated (seen on Box 2, 29 Nov 2026), so only an
+    explicit "none" rules a format out.
+    """
+    return f.get("vcodec") != "none"
 
 
 def _sound(f):
@@ -363,11 +366,35 @@ def cut_audio(media_path, out_dir, max_s=AUDIO_SECONDS):
     return {"path": path, "seconds": round(len(pcm) / 2 / AUDIO_RATE, 2), "cut": cut}
 
 
+def media_seconds(path):
+    """The file's length in seconds from its container (PyAV), or None when it does not say."""
+    import av
+
+    try:
+        with av.open(path) as box:
+            if box.duration:
+                return float(box.duration) / 1_000_000  # av.time_base
+            for s in list(box.streams.video) + list(box.streams.audio):
+                if s.duration and s.time_base:
+                    return float(s.duration * s.time_base)
+    except Exception:  # noqa: BLE001 - an unreadable file has no known length
+        return None
+    return None
+
+
+def _remove(paths):
+    for p in set(paths):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
 # ── the job ──────────────────────────────────────────────────────────────────
 
 def run(inp, out_dir, deps=None):
     """Fetch one reel. `deps` replaces the engines in tests: extract, download, frames, audio."""
-    d = {"extract": ydl_extract, "download": ydl_download, "frames": cut_frames, "audio": cut_audio}
+    d = {"extract": ydl_extract, "download": ydl_download, "frames": cut_frames, "audio": cut_audio, "length": media_seconds}
     d.update(deps or {})
     url = reel_url(inp)
     try:
@@ -381,12 +408,22 @@ def run(inp, out_dir, deps=None):
                 raise NotFetched("no_video")
             info = entries[0]
         duration = info.get("duration")
-        if not isinstance(duration, (int, float)) or duration <= 0:
-            raise NotFetched("unknown_length")  # cannot check the time limit before downloading
-        if duration > MAX_SECONDS:
+        stated = isinstance(duration, (int, float)) and duration > 0
+        # Instagram often states no length (Box 2, 29 Nov 2026). Then the time
+        # limit is checked on the downloaded file below; the download itself is
+        # held to MAX_BYTES by the size hook either way.
+        if stated and duration > MAX_SECONDS:
             raise NotFetched("too_long")
         pick = pick_formats(info)
         paths = [d["download"](info, pick["main"], out_dir, "part0")]
+        if not stated:
+            duration = d["length"](paths[0])
+            if not isinstance(duration, (int, float)) or duration <= 0:
+                _remove(paths)
+                raise NotFetched("unknown_length")
+            if duration > MAX_SECONDS:
+                _remove(paths)
+                raise NotFetched("too_long")
         if pick["sound"]:
             paths.append(d["download"](info, pick["sound"], out_dir, "part1"))
     except NotFetched as e:

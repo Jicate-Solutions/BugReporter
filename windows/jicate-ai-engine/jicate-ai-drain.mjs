@@ -1057,13 +1057,14 @@ async function selftest() {
     if (!takeReelFetch()) throw new Error(`today's ${REEL_DAILY_MAX} reel fetches are used up on this box`);
     const dir = mkdtempSync(join(tmpdir(), 'jicate-ai-job-'));
     const started = Date.now();
+    let ok = false;
     try {
       const out = JSON.parse((await runScript({ runner_kind: REEL_KIND, job_type: 'selftest' }, [], dir, {
         inputDoc: target, timeoutMs: REEL_FETCH_TIMEOUT_MS,
       })).answer);
       log(`SELFTEST reel fetched=${out.fetched} detail=${out.detail ?? 'none'} frames=${out.frames?.length ?? 0} sound_s=${out.audio?.seconds ?? 0} caption_chars=${out.caption?.length ?? 0} in ${Date.now() - started}ms`);
-      if (!out.fetched) process.exit(2);
-      if (out.audio?.path && scriptFor('stt')) {
+      ok = Boolean(out.fetched);
+      if (ok && out.audio?.path && scriptFor('stt')) {
         const v = JSON.parse((await runScript({ runner_kind: 'stt', job_type: 'selftest', input: {} },
           [{ index: 0, kind: 'audio', path: out.audio.path, bytes: 0, contentType: 'audio/wav' }], dir,
           { timeoutMs: REEL_STT_TIMEOUT_MS })).answer);
@@ -1073,6 +1074,8 @@ async function selftest() {
       try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* logged below */ }
       log(`SELFTEST reel temp folder ${existsSync(dir) ? 'STILL THERE' : 'deleted'}`);
     }
+    // After the finally, so a failed fetch still deletes its temp folder.
+    if (!ok) process.exit(2);
     return;
   }
   if (process.env.SELFTEST === 'websearch') {

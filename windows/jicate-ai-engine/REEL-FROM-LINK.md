@@ -19,7 +19,7 @@ written "Ba Da Bom").
 | Public reels only: no sign-in, no cookies, no .netrc, no cache, Instagram extractor only | reel_fetch.py `ydl_options` |
 | 30 jobs per India day across all apps (429 `daily_limit_reached`), counted and queued in one locked database call | door + `fn_ai_engine_enqueue_daily_capped` |
 | 30 real fetches per India day on the box, retries included, under a lock file | drain, `reel-fetches.json` (+ `.lock`) next to the drain |
-| Reel at most 180 s (no stated length = refused) and 50 MB (declared size, a download hook for streams with no length, and the file); plain https files only, from `*.cdninstagram.com` / `*.fbcdn.net` | reel_fetch.py |
+| Reel at most 180 s (from the metadata, or measured on the downloaded file when Instagram states no length, as it did on Box 2) and 50 MB (declared size, a download hook for streams with no length, and the file); plain https files only, from `*.cdninstagram.com` / `*.fbcdn.net` | reel_fetch.py |
 | A box whose Claude CLI does not know `--tools` refuses reel jobs (never runs with built-in tools loaded) | drain |
 | Time: fetch 150 s, voice-over 180 s, Claude the rest of 600 s | drain |
 | A Claude limit hit is NOT refunded for this task (each try fetches again), so one reel costs at most 3 fetches | drain |
