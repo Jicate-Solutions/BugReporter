@@ -49,14 +49,26 @@
 // the Control Tower says which one to use and whether to fall back to the
 // others when an account hits its limit or its key stops working.
 //
+// MEDIA BY LINK (spotted plan PR-A, 29 Nov 2026): a job may carry `media`
+// links (https, on the app's own storage, checked by the Control Tower). Each
+// is downloaded into a per-job temp folder (at most 5 MB, 20 s timeout, no
+// redirects; the folder is deleted in a finally) and images go to Claude as
+// image blocks through `--input-format stream-json`, still with no tools.
+// UNPROVEN (unknown U1): headless image input on Box 2. Prove it with
+// SELFTEST=image before switching on any task that sends pictures. If Claude
+// refuses the images, the job fails at once with IMAGE_INPUT_REFUSED (no retry).
+// Links are signed: they are never logged and never put in the prompt.
+//
 // USAGE
 //   SELFTEST=1 node jicate-ai-drain.mjs  # one local "pong" through claude, no server
+//   SELFTEST=image node jicate-ai-drain.mjs  # one tiny red picture through claude (proves U1)
 //   ONESHOT=1 node jicate-ai-drain.mjs   # take at most one job, then exit
 //   node jicate-ai-drain.mjs             # forever loop (Task Scheduler)
+//   JICATE_AI_DRAIN_NO_MAIN=1            # import only (tests); nothing runs
 // ============================================================================
 
 import { execFile } from 'node:child_process';
-import { readFileSync, mkdirSync, readdirSync } from 'node:fs';
+import { readFileSync, mkdirSync, readdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve, join } from 'node:path';
 import { tmpdir, hostname } from 'node:os';
@@ -110,9 +122,17 @@ let noEffortFlag = false;   // set once if this box's CLI rejects --effort
 let centralLabels = [];     // accounts whose key the Control Tower holds
 const keyCache = new Map(); // label -> { key, at } (memory only, 10 min)
 
-const SELFTEST   = process.env.SELFTEST === '1';
+const SELFTEST   = process.env.SELFTEST === '1' || process.env.SELFTEST === 'image';
+const NO_MAIN    = process.env.JICATE_AI_DRAIN_NO_MAIN === '1';
 
-if (!SELFTEST && (!BASE || !TOKEN)) {
+// Media by link (PR-A). Per item, and all images of one job together (base64
+// adds a third, and one Claude request must stay well under its size limit).
+export const MEDIA_MAX_BYTES = 5 * 1024 * 1024;
+export const MEDIA_MAX_ITEMS = 6;
+export const MEDIA_TIMEOUT_MS = 20_000;
+export const IMAGE_TOTAL_MAX_BYTES = 15 * 1024 * 1024;
+
+if (!NO_MAIN && !SELFTEST && (!BASE || !TOKEN)) {
   console.error(`[jicate-ai] missing JICATE_AI_URL or JICATE_AI_RUNNER_TOKEN (looked in ${ENV_FILE})`);
   process.exit(1);
 }
@@ -140,7 +160,7 @@ async function post(path, body) {
   return data;
 }
 
-class RunError extends Error {
+export class RunError extends Error {
   constructor(message, { retry = false, rateLimited = false, authFailed = false } = {}) {
     super(message);
     this.retry = retry;
@@ -210,13 +230,105 @@ async function envFor(label) {
   return env;
 }
 
+// ── media by link ───────────────────────────────────────────────────────────
+
+/** The picture type Claude accepts, from the file's first bytes; null for anything else. */
+export function sniffImageType(buf) {
+  if (!buf || buf.length < 12) return null;
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf.subarray(0, 4).toString('latin1') === 'GIF8') return 'image/gif';
+  if (buf.subarray(0, 4).toString('latin1') === 'RIFF' && buf.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp';
+  return null;
+}
+
+const MEDIA_EXT = { image: 'img', audio: 'audio', video: 'video' };
+
 /**
- * One headless Claude call on the Max seat. No tools, no MCP, no hooks, no
- * skills, no transcript on disk. Returns { answer, usage }.
+ * Download a job's media into `dir` (a per-job temp folder the caller deletes).
+ * File names are made here (media-0.audio ...), never taken from the link.
+ * Fails without retry when the link is refused or gone (it will not get
+ * better), the file is too big, or the link is not https; with retry on a
+ * network hiccup or a server error. Never puts the link in an error.
+ * Returns [{ index, kind, path, bytes, contentType }].
  */
-async function runClaude(job, label = 'default') {
-  mkdirSync(SANDBOX, { recursive: true });
-  const env = await envFor(label);
+export async function downloadMedia(items, dir, { fetchImpl = fetch, maxBytes = MEDIA_MAX_BYTES, timeoutMs = MEDIA_TIMEOUT_MS } = {}) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  if (items.length > MEDIA_MAX_ITEMS) throw new RunError(`job has ${items.length} media items; at most ${MEDIA_MAX_ITEMS}`);
+  const out = [];
+  for (const [index, item] of items.entries()) {
+    const at = `media[${index}]`;
+    if (!item || typeof item.url !== 'string' || !item.url.startsWith('https://') || !MEDIA_EXT[item.kind]) {
+      throw new RunError(`${at}: not an https media link of a known kind`);
+    }
+    let r;
+    try {
+      r = await fetchImpl(item.url, { redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
+    } catch (e) {
+      const timedOut = e?.name === 'TimeoutError' || e?.name === 'AbortError';
+      throw new RunError(`${at}: download ${timedOut ? `took longer than ${timeoutMs / 1000}s` : 'failed (network or redirect)'}`, { retry: true });
+    }
+    if (!r.ok) {
+      // 4xx: refused, expired or gone. A retry would get the same answer.
+      throw new RunError(`${at}: download refused with HTTP ${r.status}`, { retry: r.status >= 500 || r.status === 429 });
+    }
+    const declared = Number(r.headers?.get?.('content-length'));
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new RunError(`${at}: file is ${declared} bytes; the limit is ${maxBytes}`);
+    }
+    const chunks = [];
+    let bytes = 0;
+    try {
+      for await (const chunk of r.body ?? []) {
+        bytes += chunk.length;
+        if (bytes > maxBytes) throw new RunError(`${at}: file is larger than ${maxBytes} bytes`);
+        chunks.push(chunk);
+      }
+    } catch (e) {
+      if (e instanceof RunError) throw e;
+      throw new RunError(`${at}: download broke off`, { retry: true });
+    }
+    if (bytes === 0) throw new RunError(`${at}: file is empty`);
+    const path = join(dir, `media-${index}.${MEDIA_EXT[item.kind]}`);
+    writeFileSync(path, Buffer.concat(chunks.map((c) => Buffer.from(c))));
+    out.push({ index, kind: item.kind, path, bytes, contentType: r.headers?.get?.('content-type') || null });
+  }
+  return out;
+}
+
+/**
+ * Claude image blocks for the downloaded images, in order. Only PNG, JPEG,
+ * GIF and WebP (checked from the bytes, not the link or the header).
+ */
+export function imageBlocks(files, { readImpl = readFileSync, totalMax = IMAGE_TOTAL_MAX_BYTES } = {}) {
+  const blocks = [];
+  let total = 0;
+  for (const f of files) {
+    if (f.kind !== 'image') continue;
+    const buf = readImpl(f.path);
+    const mediaType = sniffImageType(buf);
+    if (!mediaType) throw new RunError(`media[${f.index}]: not a PNG, JPEG, GIF or WebP picture`);
+    total += buf.length;
+    if (total > totalMax) throw new RunError(`the job's pictures add up to more than ${totalMax} bytes`);
+    blocks.push({ type: 'image', source: { type: 'base64', media_type: mediaType, data: buf.toString('base64') } });
+  }
+  return blocks;
+}
+
+/** What goes to claude's stdin: the plain prompt, or one stream-json user message with the pictures. */
+export function stdinFor(prompt, blocks) {
+  if (!blocks || blocks.length === 0) return prompt;
+  return JSON.stringify({
+    type: 'user',
+    message: { role: 'user', content: [{ type: 'text', text: prompt }, ...blocks] },
+  }) + '\n';
+}
+
+// Claude refusing the picture input itself (U1 not available on this box).
+const IMAGE_REFUSED_RE = /image|input.?format|stream-json|content block|media.?type|invalid.*(message|input)/i;
+
+/** The command-line flags for one run. Pure, so the lockdown can be tested. */
+export function claudeArgs(job, { images = false, noEffort = false } = {}) {
   const args = [
     '-p', '--model', job.model, '--output-format', 'stream-json', '--verbose',
     '--restricted',              // ignore project/local settings and hooks
@@ -225,11 +337,26 @@ async function runClaude(job, label = 'default') {
     '--disable-slash-commands',  // no skills
     '--allowedTools', '',        // pure text: no files, no shell, no network
   ];
+  // Pictures arrive as one stream-json message on stdin. Still no tools: the
+  // Read tool stays off, so a caption cannot make the model open files here.
+  if (images) args.push('--input-format', 'stream-json');
   // Effort chosen per task on the AI Models page; skipped when the CLI on this
   // box is too old to know the flag (see runWithAccounts).
-  if (job.effort && /^(low|medium|high|xhigh|max)$/.test(job.effort) && !noEffortFlag) {
+  if (job.effort && /^(low|medium|high|xhigh|max)$/.test(job.effort) && !noEffort) {
     args.push('--effort', job.effort);
   }
+  return args;
+}
+
+/**
+ * One headless Claude call on the Max seat. No tools, no MCP, no hooks, no
+ * skills, no transcript on disk. Returns { answer, usage }.
+ */
+async function runClaude(job, label = 'default', blocks = []) {
+  mkdirSync(SANDBOX, { recursive: true });
+  const env = await envFor(label);
+  const images = blocks.length > 0;
+  const args = claudeArgs(job, { images, noEffort: noEffortFlag });
   const timeout = Math.max(10_000, Number(job.timeout_ms) || 120_000);
   return new Promise((resolvePromise, reject) => {
     const child = execFile(
@@ -261,9 +388,12 @@ async function runClaude(job, label = 'default') {
         } : null;
         if (!d) {
           const msg = String(stderr || err?.message || stdout || 'no output').slice(0, 300);
-          return reject(new RunError(`claude failed: ${msg}`, {
-            retry: true, rateLimited: RATE_LIMIT_RE.test(msg), authFailed: AUTH_FAIL_RE.test(msg),
-          }));
+          const rateLimited = RATE_LIMIT_RE.test(msg);
+          const authFailed = AUTH_FAIL_RE.test(msg);
+          if (images && !rateLimited && !authFailed && IMAGE_REFUSED_RE.test(msg)) {
+            return reject(new RunError(`IMAGE_INPUT_REFUSED: this box's Claude would not take the pictures (unknown U1): ${msg}`));
+          }
+          return reject(new RunError(`claude failed: ${msg}`, { retry: true, rateLimited, authFailed }));
         }
         // modelUsage also lists the CLI's side-work model (Haiku), in no fixed
         // order. Record the model asked for, else the one that wrote the most.
@@ -285,6 +415,12 @@ async function runClaude(job, label = 'default') {
         if (d.is_error) {
           const msg = String(d.result ?? d.subtype ?? 'error').slice(0, 300);
           const limited = RATE_LIMIT_RE.test(msg);
+          if (images && !limited && !AUTH_FAIL_RE.test(msg) && IMAGE_REFUSED_RE.test(msg)) {
+            return reject(Object.assign(
+              new RunError(`IMAGE_INPUT_REFUSED: this box's Claude would not take the pictures (unknown U1): ${msg}`),
+              { usage },
+            ));
+          }
           return reject(Object.assign(
             new RunError(`claude error: ${msg}`, {
               retry: true, rateLimited: limited, authFailed: !limited && AUTH_FAIL_RE.test(msg),
@@ -295,7 +431,7 @@ async function runClaude(job, label = 'default') {
         resolvePromise({ answer: String(d.result ?? '').trim(), usage });
       },
     );
-    child.stdin.end(job.prompt);
+    child.stdin.end(stdinFor(job.prompt, blocks));
   });
 }
 
@@ -312,7 +448,7 @@ function clearCooling(label) {
  * account when one hits its limit or its key fails. Order: chosen, the other
  * extra accounts, then the box's own sign-in. Returns { answer, usage, label }.
  */
-async function runWithAccounts(job, choice) {
+async function runWithAccounts(job, choice, blocks = []) {
   const chosen = choice?.use && LABEL_RE.test(choice.use) ? choice.use : 'default';
   const all = [chosen, ...listAccounts(), ...centralLabels, 'default'].filter((l, i, a) => a.indexOf(l) === i);
   const order = choice?.fallback === false ? [chosen] : all;
@@ -322,7 +458,7 @@ async function runWithAccounts(job, choice) {
   let lastErr;
   for (const label of tryList) {
     try {
-      const out = await runClaude(job, label);
+      const out = await runClaude(job, label, blocks);
       clearCooling(label);
       return { ...out, label };
     } catch (e) {
@@ -330,7 +466,7 @@ async function runWithAccounts(job, choice) {
         noEffortFlag = true;
         logErr('this Claude CLI does not know --effort; running without it from now on');
         try {
-          const out = await runClaude(job, label);
+          const out = await runClaude(job, label, blocks);
           clearCooling(label);
           return { ...out, label };
         } catch (e2) {
@@ -359,8 +495,21 @@ async function drainOnce() {
   // Log ids only - never the payload or the answer.
   log(`claimed ${job.job_id} ${job.job_type} attempt=${job.attempts} model=${job.model} effort=${job.effort || 'default'} account=${account?.use || 'default'}`);
   const started = Date.now();
+  // Per-job temp folder for media; deleted in the finally below, whatever happens.
+  let jobDir = null;
   try {
-    const { answer, usage, label } = await runWithAccounts(job, account);
+    let blocks = [];
+    if (Array.isArray(job.media) && job.media.length) {
+      jobDir = mkdtempSync(join(tmpdir(), 'jicate-ai-job-'));
+      const files = await downloadMedia(job.media, jobDir);
+      const notPictures = files.filter((f) => f.kind !== 'image');
+      if (notPictures.length) {
+        throw new RunError(`media[${notPictures[0].index}] is ${notPictures[0].kind}; a Claude task can only be shown pictures`);
+      }
+      blocks = imageBlocks(files);
+      log(`media ${job.job_id}: ${files.length} item(s), ${files.reduce((n, f) => n + f.bytes, 0)} bytes`);
+    }
+    const { answer, usage, label } = await runWithAccounts(job, account, blocks);
     if (!answer) throw new RunError('claude returned empty output', { retry: true });
     const done = await post('/api/internal/ai-engine/complete', {
       job_id: job.job_id, answer,
@@ -380,10 +529,29 @@ async function drainOnce() {
       usage: { ...(e?.usage || {}), ...(e?.account ? { account: e.account } : {}), duration_ms: Date.now() - started },
     }).catch((e2) => logErr(`release failed: ${String(e2?.message || e2).slice(0, 200)}`));
     return { worked: true, rateLimited: Boolean(e?.rateLimited) };
+  } finally {
+    if (jobDir) {
+      try { rmSync(jobDir, { recursive: true, force: true }); } catch (e) { logErr(`could not delete ${jobDir}: ${String(e?.message || e).slice(0, 120)}`); }
+    }
   }
 }
 
+// A 16x16 solid red PNG, for SELFTEST=image (unknown U1).
+const SELFTEST_PNG = 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR4nGO4IyJCEmIY1TCqYfhqAAACcQQQFwFJQgAAAABJRU5ErkJggg==';
+
 async function selftest() {
+  if (process.env.SELFTEST === 'image') {
+    // Proves headless image input with every tool off (unknown U1).
+    const started = Date.now();
+    const blocks = [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: SELFTEST_PNG } }];
+    const { answer, usage } = await runClaude({
+      model: 'sonnet', timeout_ms: 120_000,
+      prompt: 'What single colour fills the attached picture? Reply with one lower-case word.',
+    }, 'default', blocks);
+    log(`SELFTEST image answer=${JSON.stringify(answer)} model=${usage.model_id} in ${Date.now() - started}ms`);
+    if (!answer.toLowerCase().includes('red')) process.exit(2);
+    return;
+  }
   // Proves claude.exe path, the Max sign-in and the locked-down flags on this box.
   const started = Date.now();
   const { answer, usage } = await runClaude({
@@ -440,7 +608,9 @@ async function main() {
   }
 }
 
-main().catch((e) => {
-  logErr(`fatal: ${String(e?.message || e)}`);
-  process.exit(1);
-});
+if (!NO_MAIN) {
+  main().catch((e) => {
+    logErr(`fatal: ${String(e?.message || e)}`);
+    process.exit(1);
+  });
+}

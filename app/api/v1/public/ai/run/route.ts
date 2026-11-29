@@ -21,6 +21,11 @@
  * drained by the JICATE Windows box. Same gates, same request, same poll
  * envelope — an app cannot tell which engine answered. GET checks this
  * platform's queue first and falls back to MyJKKN for any other job id.
+ *
+ * Media by link (2026-11-29, spotted plan PR-A): payload.media may list
+ * {url, kind: image|audio|video, mime?, bytes?}: https links on a host in the
+ * app's settings.ai.media_hosts, at most 6 (lib/ai-engine/media.ts). Only
+ * JICATE engine tasks take media; the drain downloads it (5 MB cap).
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -41,6 +46,7 @@ import {
   enforceRateLimit,
   AI_RUN_RATE_LIMIT
 } from '@/lib/middleware/rate-limit';
+import { checkMedia, mediaHostsFrom } from '@/lib/ai-engine/media';
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -50,6 +56,11 @@ interface AiSettings {
   allowed_tasks?: string[];
   /** Per-app override of the 30/min AI run limit (e.g. Plug the Leak: a whole class asks at once). */
   runs_per_minute?: number;
+  /**
+   * Hosts this app's media links may point at (its OWN storage), matched
+   * exactly. Empty or missing = the app may send no media. lib/ai-engine/media.ts
+   */
+  media_hosts?: string[];
 }
 
 function engineConfig(): { base: string; key: string } | null {
@@ -176,6 +187,31 @@ export const POST = withApiKeyAuth(async (request: NextRequest, context) => {
       `Task "${task}" is switched off on the platform right now.`,
       503
     );
+  }
+
+  // Media by link (payload.media): https links on this app's own media hosts
+  // only. Checked here; the drain enforces the real 5 MB cap while it downloads.
+  const media = checkMedia(
+    (payload as Record<string, unknown>).media,
+    mediaHostsFrom(ai.media_hosts)
+  );
+  if (!media.ok) {
+    return createApiErrorResponse(
+      media.code,
+      media.message,
+      media.code === 'media_too_large' ? 413 : media.code === 'media_not_allowed' ? 403 : 400
+    );
+  }
+  if (media.media) {
+    if (!engineTask?.enabled) {
+      // MyJKKN's engine would receive the links as plain text.
+      return createApiErrorResponse(
+        'media_not_supported',
+        `Task "${task}" does not take media.`,
+        400
+      );
+    }
+    (payload as Record<string, unknown>).media = media.media;
   }
 
   // ── JICATE engine path (task switched ON there) ──
