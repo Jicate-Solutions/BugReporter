@@ -65,7 +65,7 @@ export async function proxy(request: NextRequest) {
     const response = NextResponse.redirect(url);
     const next = safeNextPath(`${request.nextUrl.pathname}${request.nextUrl.search}`);
     if (next) {
-      response.cookies.set(NEXT_PATH_COOKIE, encodeURIComponent(next), {
+      response.cookies.set(NEXT_PATH_COOKIE, next, {
         path: '/',
         httpOnly: true,
         sameSite: 'lax',
