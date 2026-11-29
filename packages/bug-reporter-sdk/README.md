@@ -237,7 +237,7 @@ It returns `{ status, result, error, job_id }` and does not throw for refusals, 
 | `rejected` | `ai_not_enabled` (403) | AI is not switched on for this app | Ask the platform admin |
 | `rejected` | `task_not_permitted` (403) | This task is not on your app's approved list | Ask the platform admin to add it |
 | `rejected` | `task_switched_off` (503) | The task is paused on the platform | Try later |
-| `rejected` | `RATE_LIMIT_EXCEEDED` or `RATE_LIMITED` (429) | Over 30 runs a minute; `error.retryAfterSeconds` says how long to wait | Wait, then run again |
+| `rejected` | `RATE_LIMIT_EXCEEDED` or `RATE_LIMITED` (429) | Over 30 runs a minute; `error.retryAfterSeconds` says how long to wait (sent with `RATE_LIMIT_EXCEEDED`; may be missing with `RATE_LIMITED`) | Wait, then run again |
 | `rejected` | `payload_too_large` (413), `BAD_REQUEST` (400), `INVALID_API_KEY` (401) | The request itself was wrong | Fix the call |
 | `rejected` | `AI_UNAVAILABLE` (502), `network_error` | The platform could not be reached | Try again shortly |
 
