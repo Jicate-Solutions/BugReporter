@@ -1,6 +1,9 @@
 import { OrganizationProvider } from '@/hooks/organizations/use-organization-context';
 import { OrganizationServerService } from '@/lib/services/organizations/server';
-import { notFound } from 'next/navigation';
+import { redirect } from 'next/navigation';
+import { createClient } from '@/lib/supabase/server';
+import { hasAppMemberships } from '@/lib/services/app-viewer/server';
+import { AccessMessage, CONTACT_ADMIN } from '../../my-apps/_components/access-message';
 import { AppSidebar } from '@/components/dashboard/app-sidebar';
 import { DashboardHeader } from '@/components/dashboard/header';
 import { SidebarInset, SidebarProvider } from '@/components/ui/sidebar';
@@ -20,7 +23,23 @@ export default async function OrganizationLayout({
   const currentOrg = await OrganizationServerService.getOrganizationBySlug(slug);
 
   if (!currentOrg) {
-    notFound();
+    // RLS hides an organization the caller does not belong to, so "missing"
+    // and "no access" look the same here. Signed-out visitors are sent to
+    // sign in by the proxy; a signed-in non-member gets an explicit message
+    // instead of a bare 404 (CLAUDE.md rule 27), with a way to their own apps.
+    const supabase = await createClient();
+    const {
+      data: { user }
+    } = await supabase.auth.getUser();
+    if (!user) redirect('/login');
+    const hasApps = await hasAppMemberships(supabase, user.id);
+    return (
+      <AccessMessage
+        title="You don't have access to this organization"
+        body={`This organization does not exist, or you have not been added to it. ${CONTACT_ADMIN}`}
+        links={hasApps ? [{ href: '/my-apps', label: 'Go to My apps' }] : []}
+      />
+    );
   }
 
   return (

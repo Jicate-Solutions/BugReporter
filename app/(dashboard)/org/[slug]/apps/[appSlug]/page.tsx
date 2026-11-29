@@ -16,6 +16,7 @@ import { Separator } from '@/components/ui/separator';
 import Link from 'next/link';
 import { ApplicationStats } from '../_components/application-stats';
 import { ApiKeyDisplay } from '../_components/api-key-display';
+import { SdkSnippet } from '../_components/sdk-snippet';
 import { BugPortalPrompt } from './_components/bug-portal-prompt';
 import {
   ExternalLink,
@@ -201,21 +202,7 @@ export default async function ApplicationPage({
             <CardContent>
               <ApiKeyDisplay apiKey={application.api_key} />
 
-              <div className='mt-6 rounded-lg bg-blue-50 dark:bg-blue-950/20 p-4 border border-blue-200 dark:border-blue-900'>
-                <h4 className='text-sm font-semibold text-blue-900 dark:text-blue-100 mb-2'>
-                  SDK Integration
-                </h4>
-                <p className='text-xs text-blue-800 dark:text-blue-200 mb-3'>
-                  Use this API key to integrate the bug reporter SDK into your
-                  application:
-                </p>
-                <code className='block bg-blue-100 dark:bg-blue-950 text-blue-900 dark:text-blue-100 p-3 rounded text-xs overflow-x-auto'>
-                  {`<BugReporterProvider
-  apiKey="${application.api_key}"
-  apiUrl="https://your-platform.com"
->`}
-                </code>
-              </div>
+              <SdkSnippet apiKey={application.api_key} />
             </CardContent>
           </Card>
 

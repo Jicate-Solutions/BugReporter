@@ -1,5 +1,11 @@
 import { createServerClient } from '@supabase/ssr';
 import { NextResponse, type NextRequest } from 'next/server';
+import {
+  NEXT_PATH_COOKIE,
+  NEXT_PATH_MAX_AGE_SECONDS,
+  isProtectedPath,
+  safeNextPath
+} from '@/lib/auth/next-path';
 
 /**
  * Middleware for Supabase authentication
@@ -48,19 +54,26 @@ export async function proxy(request: NextRequest) {
     data: { user }
   } = await supabase.auth.getUser();
 
-  // Protected routes that require authentication
-  if (
-    !user &&
-    (request.nextUrl.pathname.startsWith('/dashboard') ||
-      request.nextUrl.pathname.startsWith('/organizations') ||
-      request.nextUrl.pathname.startsWith('/applications') ||
-      request.nextUrl.pathname.startsWith('/bugs'))
-  ) {
-    // Redirect to login if accessing protected route without authentication
+  // Protected routes that require authentication. A signed-out visitor is sent
+  // to sign in (never a bare 404, CLAUDE.md rule 27) and the page they asked
+  // for is remembered in a short-lived cookie the OAuth callback reads back.
+  if (!user && isProtectedPath(request.nextUrl.pathname)) {
     const url = request.nextUrl.clone();
-    url.pathname = '/auth/login';
+    url.pathname = '/login';
+    url.search = '';
     url.searchParams.set('redirectedFrom', request.nextUrl.pathname);
-    return NextResponse.redirect(url);
+    const response = NextResponse.redirect(url);
+    const next = safeNextPath(`${request.nextUrl.pathname}${request.nextUrl.search}`);
+    if (next) {
+      response.cookies.set(NEXT_PATH_COOKIE, encodeURIComponent(next), {
+        path: '/',
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: request.nextUrl.protocol === 'https:',
+        maxAge: NEXT_PATH_MAX_AGE_SECONDS
+      });
+    }
+    return response;
   }
 
   // Redirect authenticated users away from auth pages
