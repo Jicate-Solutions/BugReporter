@@ -107,7 +107,7 @@
 // ============================================================================
 
 import { execFile } from 'node:child_process';
-import { readFileSync, mkdirSync, readdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, mkdirSync, readdirSync, mkdtempSync, rmSync, writeFileSync, existsSync, openSync, closeSync, statSync, unlinkSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve, join, sep } from 'node:path';
 import { tmpdir, hostname } from 'node:os';
@@ -638,7 +638,7 @@ function clearCooling(label) {
  * account when one hits its limit or its key fails. Order: chosen, the other
  * extra accounts, then the box's own sign-in. Returns { answer, usage, label }.
  */
-async function runWithAccounts(job, choice, blocks = [], { noDefault = false } = {}) {
+async function runWithAccounts(job, choice, blocks = [], { noDefault = false, strictTools = false } = {}) {
   const chosen = choice?.use && LABEL_RE.test(choice.use) ? choice.use : 'default';
   const all = [chosen, ...listAccounts(), ...centralLabels, 'default']
     .filter((l, i, a) => a.indexOf(l) === i)
@@ -657,6 +657,9 @@ async function runWithAccounts(job, choice, blocks = [], { noDefault = false } =
       if (!noToolsFlag && /unknown option.*--tools\b/i.test(String(e?.message))) {
         noToolsFlag = true;
         logErr('this Claude CLI does not know --tools; built-in tools stay LOADED (only not approved). Update the CLI on this box.');
+        // A job that reads untrusted text from the open web (a reel's caption)
+        // never runs with the built-in tools loaded.
+        if (strictTools) throw new RunError('this Claude CLI does not know --tools: refused rather than run with built-in tools loaded');
         try {
           const out = await runClaude(job, label, blocks);
           clearCooling(label);
@@ -736,8 +739,42 @@ export function istDay(now = Date.now()) {
  * Returns false (and takes nothing) once REEL_DAILY_MAX is reached. A missing
  * or broken count file starts the day at 0.
  */
+/**
+ * Run fn() holding <file>.lock (created with 'wx', so only one holder), for
+ * the workers on one box sharing the count file. Waits up to waitMs; a lock
+ * older than staleMs (a worker killed mid-count) is removed. Throws a RunError
+ * (retried) when the lock cannot be had.
+ */
+export function withFileLock(file, fn, { waitMs = 5_000, staleMs = 30_000, stepMs = 50 } = {}) {
+  const lock = `${file}.lock`;
+  const until = Date.now() + waitMs;
+  let fd = null;
+  while (fd === null) {
+    try {
+      fd = openSync(lock, 'wx');
+    } catch (e) {
+      if (e?.code !== 'EEXIST') throw new RunError(`could not lock the reel count: ${e?.code || 'error'}`, { retry: true });
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > staleMs) { unlinkSync(lock); continue; }
+      } catch { continue; /* gone meanwhile: try again */ }
+      if (Date.now() >= until) throw new RunError('the reel count stayed locked; try again', { retry: true });
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, stepMs);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try { closeSync(fd); } catch { /* ignore */ }
+    try { unlinkSync(lock); } catch { /* ignore */ }
+  }
+}
+
 export function takeReelFetch({ file = REEL_COUNT_FILE, now = Date.now(), cap = REEL_DAILY_MAX,
-  read = (f) => readFileSync(f, 'utf8'), write = (f, t) => writeFileSync(f, t) } = {}) {
+  read = (f) => readFileSync(f, 'utf8'), write = (f, t) => writeFileSync(f, t), lock = withFileLock } = {}) {
+  return lock(file, () => countReelFetch({ file, now, cap, read, write }));
+}
+
+function countReelFetch({ file, now, cap, read, write }) {
   const day = istDay(now);
   let count = 0;
   try {
@@ -835,8 +872,13 @@ function insideJob(jobDir, p) {
  * failures come back as a friendly answer; only a Claude failure throws.
  */
 export async function runReelJob(job, account, jobDir, deps = {}) {
-  const d = { runScript, runWithAccounts, takeReelFetch, scriptFor, now: () => Date.now(), ...deps };
+  const d = { runScript, runWithAccounts, takeReelFetch, scriptFor, now: () => Date.now(), toolsFlagMissing: () => noToolsFlag, ...deps };
   const started = d.now();
+  // An old CLI without --tools would run Claude with the built-in tools loaded,
+  // on a caption written by a stranger: refuse before spending a fetch.
+  if (d.toolsFlagMissing()) {
+    throw new RunError("this box's Claude CLI does not know --tools; reel jobs are refused until it is updated");
+  }
   const target = reelTarget(job.input?.reel_url);
   const done = (answer, extra = {}) => ({ answer: JSON.stringify(answer), usage: { model_id: 'reel-fetch', ...extra }, label: null });
   if (!target) return done(reelNotFetched('bad_link'));
@@ -891,7 +933,7 @@ export async function runReelJob(job, account, jobDir, deps = {}) {
     duration_s: fetched.duration_s ?? null,
   });
   const left = (Number(job.timeout_ms) || 600_000) - (d.now() - started) - 15_000;
-  const run = await d.runWithAccounts({ ...job, prompt, timeout_ms: Math.max(REEL_CLAUDE_MIN_MS, left) }, account, blocks);
+  const run = await d.runWithAccounts({ ...job, prompt, timeout_ms: Math.max(REEL_CLAUDE_MIN_MS, left) }, account, blocks, { strictTools: true });
   if (!run.answer) throw new RunError('claude returned empty output', { retry: true });
   const answer = composeReelAnswer(parseModelObject(run.answer), fetched, voice);
   return { answer: JSON.stringify(answer), usage: run.usage, label: run.label, toolsUsed: run.toolsUsed };

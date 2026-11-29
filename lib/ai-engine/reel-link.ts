@@ -10,8 +10,9 @@
  *     so no other host, port, user:password@ or path can ever be fetched (SSRF).
  *     The box checks the shortcode again and rebuilds the link itself.
  *   - the daily cap: at most REEL_FETCH_DAILY_CAP jobs of this task per India
- *     day, across every app, refused with 429 daily_limit_reached. The box
- *     keeps its own count of real fetches (retries included) with the same cap.
+ *     day, across every app, refused with 429 daily_limit_reached. Counted and
+ *     enqueued in one locked database call (enqueueReelJob). The box keeps its
+ *     own count of real fetches (retries included) with the same cap.
  *   - no media: the whole point is that the app has no file to send.
  *   - the dedupe key defaults to the shortcode, so a double tap is one fetch.
  *
@@ -20,7 +21,6 @@
  */
 
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { istToday } from '@/lib/ai-engine/india-time';
 
 export const REEL_LINK_TASK = 'spotted.reel_from_link';
 /** Reel fetches a day across Spotted (Director: "at most about 30"). */
@@ -66,47 +66,20 @@ export function normaliseReelLink(raw: unknown): ReelLink {
   return { ok: true, url: `https://www.instagram.com/${kind}/${m[2]}/`, kind, shortcode: m[2] };
 }
 
-/** The UTC moment India's current day began (00:00 IST = 18:30 UTC the day before). */
-export function istDayStartIso(now: number): string {
-  return new Date(Date.parse(`${istToday(now)}T00:00:00+05:30`)).toISOString();
-}
-
 export type ReelDoorCheck =
   | { ok: true; payload: Record<string, unknown>; dedupeKey: string }
   | { ok: false; status: number; code: string; message: string };
 
-/**
- * Everything the public door checks for spotted.reel_from_link, before enqueue.
- * Fails closed: if today's count cannot be read, the job is refused.
- */
-export async function checkReelLinkJob(
-  admin: SupabaseClient,
+/** The door's checks for spotted.reel_from_link that need no database: the link, no media, the language. */
+export function checkReelLinkJob(
   payload: Record<string, unknown>,
-  { now = Date.now(), dedupeKey }: { now?: number; dedupeKey?: string } = {}
-): Promise<ReelDoorCheck> {
+  { dedupeKey }: { dedupeKey?: string } = {}
+): ReelDoorCheck {
   if (payload.media !== undefined && payload.media !== null) {
     return { ok: false, status: 400, code: 'media_not_supported', message: `${REEL_LINK_TASK} takes only reel_url, no media.` };
   }
   const link = normaliseReelLink(payload.reel_url);
   if (!link.ok) return { ok: false, status: 400, code: 'reel_link_invalid', message: link.message };
-
-  const { count, error } = await admin
-    .from('ai_jobs')
-    .select('id', { count: 'exact', head: true })
-    .eq('job_type', REEL_LINK_TASK)
-    .gte('requested_at', istDayStartIso(now));
-  if (error || typeof count !== 'number') {
-    return { ok: false, status: 502, code: 'AI_UNAVAILABLE', message: 'Could not check today\'s reel count. Try again shortly.' };
-  }
-  if (count >= REEL_FETCH_DAILY_CAP) {
-    return {
-      ok: false,
-      status: 429,
-      code: 'daily_limit_reached',
-      message: `Today's ${REEL_FETCH_DAILY_CAP} reel fetches are used up. Please upload this reel, or try the link again tomorrow.`
-    };
-  }
-
   const language = typeof payload.language === 'string' ? payload.language.trim().toLowerCase() : undefined;
   return {
     ok: true,
@@ -116,4 +89,35 @@ export async function checkReelLinkJob(
     },
     dedupeKey: dedupeKey ?? `reel:${link.kind}:${link.shortcode}`
   };
+}
+
+export const REEL_LIMIT_MESSAGE = `Today's ${REEL_FETCH_DAILY_CAP} reel fetches are used up. Please upload this reel, or try the link again tomorrow.`;
+
+export type CappedEnqueueOutcome =
+  | { ok: true; job_id: string; interactive: boolean }
+  | { ok: false; error: string; max_bytes?: number };
+
+/**
+ * Count today's jobs and enqueue in ONE database call
+ * (fn_ai_engine_enqueue_daily_capped, migration 20261129_spotted_reel_from_link_cap.sql),
+ * under an advisory lock, so two requests at once cannot both pass the cap.
+ * Fails closed: if the function is not in the database yet, the job is refused
+ * (error 'cap_unavailable'), never enqueued without the cap.
+ */
+export async function enqueueReelJob(
+  admin: SupabaseClient,
+  args: { applicationId: string; appSlug: string; organizationId: string; payload: Record<string, unknown>; dedupeKey: string }
+): Promise<CappedEnqueueOutcome> {
+  const { data, error } = await admin.rpc('fn_ai_engine_enqueue_daily_capped', {
+    p_job_type: REEL_LINK_TASK,
+    p_cap: REEL_FETCH_DAILY_CAP,
+    p_application_id: args.applicationId,
+    p_app_slug: args.appSlug,
+    p_organization_id: args.organizationId,
+    p_payload: args.payload,
+    p_dedupe_key: args.dedupeKey
+  });
+  if (error?.code === 'PGRST202') return { ok: false, error: 'cap_unavailable' };
+  if (error) throw new Error(`enqueue failed: ${error.message}`);
+  return data as CappedEnqueueOutcome;
 }

@@ -38,8 +38,8 @@ Exit 0 either way: a reel that cannot be fetched is an answer, not a crash.
 Exit 3 = bad input (no valid shortcode). The link and the caption are never
 written to stderr.
 
-detail codes: login_required, not_available, too_long, too_big, no_video,
-blocked_host, fetch_failed, bad_link.
+detail codes: login_required, not_available, unknown_length, too_long, too_big,
+no_video, blocked_host, fetch_failed, bad_link.
 """
 
 import json
@@ -71,6 +71,10 @@ MEDIA_HOST_SUFFIXES = (".cdninstagram.com", ".fbcdn.net")
 
 class BadInput(Exception):
     """Input this script can never handle: exit 3."""
+
+
+class _TooBig(Exception):
+    """Raised from the progress hook once a download passes MAX_BYTES."""
 
 
 class NotFetched(Exception):
@@ -118,11 +122,12 @@ def _size(f):
 
 
 def _fits(f):
-    """A format small enough, from a CDN host, not taller than MAX_HEIGHT."""
+    """A format small enough, a plain https file (no HLS/DASH pieces) from a CDN host, not taller than MAX_HEIGHT."""
     s = _size(f)
     h = f.get("height")
     return (
         isinstance(f.get("url"), str)
+        and f.get("protocol") == "https"
         and host_ok(f["url"])
         and (s is None or s <= MAX_BYTES)
         and (not isinstance(h, (int, float)) or h <= MAX_HEIGHT)
@@ -235,7 +240,14 @@ def ydl_download(info, format_id, out_dir, name):
     """Fetch one format of an already-read reel to <out_dir>/<name>.<ext>. Returns the path."""
     import yt_dlp
 
-    opts = dict(ydl_options(out_dir), format=format_id, outtmpl={"default": f"{name}.%(ext)s"})
+    def stop_when_too_big(d):
+        # max_filesize trusts the declared size; a stream with no Content-Length
+        # is stopped here instead, as soon as it passes MAX_BYTES.
+        if (d.get("downloaded_bytes") or 0) > MAX_BYTES:
+            raise _TooBig()
+
+    opts = dict(ydl_options(out_dir), format=format_id, outtmpl={"default": f"{name}.%(ext)s"},
+                progress_hooks=[stop_when_too_big])
     # A fresh entry with only the formats: an already-processed entry carries a
     # top-level url for its own format pick, which yt-dlp would fetch instead.
     fresh = {k: info[k] for k in ("id", "title", "extractor", "extractor_key", "webpage_url", "duration") if k in info}
@@ -244,7 +256,11 @@ def ydl_download(info, format_id, out_dir, name):
         with yt_dlp.YoutubeDL(opts) as ydl:
             done = ydl.process_ie_result(fresh, download=True)
             path = (done.get("requested_downloads") or [{}])[0].get("filepath") or ydl.prepare_filename(done)
+    except _TooBig:
+        raise NotFetched("too_big")
     except yt_dlp.utils.DownloadError as e:
+        if isinstance((getattr(e, "exc_info", None) or (None, None))[1], _TooBig):
+            raise NotFetched("too_big")
         raise NotFetched(detail_for(e))
     if not path or not os.path.isfile(path):
         raise NotFetched("too_big")  # yt-dlp skips a file over max_filesize without an error
@@ -365,7 +381,9 @@ def run(inp, out_dir, deps=None):
                 raise NotFetched("no_video")
             info = entries[0]
         duration = info.get("duration")
-        if isinstance(duration, (int, float)) and duration > MAX_SECONDS:
+        if not isinstance(duration, (int, float)) or duration <= 0:
+            raise NotFetched("unknown_length")  # cannot check the time limit before downloading
+        if duration > MAX_SECONDS:
             raise NotFetched("too_long")
         pick = pick_formats(info)
         paths = [d["download"](info, pick["main"], out_dir, "part0")]

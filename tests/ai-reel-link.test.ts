@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   checkReelLinkJob,
-  istDayStartIso,
+  enqueueReelJob,
   normaliseReelLink,
   REEL_FETCH_DAILY_CAP,
   REEL_LINK_TASK
@@ -75,77 +75,44 @@ describe('normaliseReelLink', () => {
   });
 });
 
-describe('istDayStartIso', () => {
-  it('is 00:00 India time, which is 18:30 UTC the day before', () => {
-    expect(istDayStartIso(Date.parse('2026-11-29T20:00:00Z'))).toBe('2026-11-29T18:30:00.000Z'); // 01:30 IST on the 30th
-    expect(istDayStartIso(Date.parse('2026-11-29T18:00:00Z'))).toBe('2026-11-28T18:30:00.000Z'); // 23:30 IST on the 29th
-  });
-});
-
-/** A fake service client that answers today's count. */
-function counting(count: number | null, error: unknown = null) {
-  const seen: Record<string, unknown> = {};
-  const admin = {
-    from: (t: string) => {
-      seen.table = t;
-      return {
-        select: (_c: string, o: unknown) => {
-          seen.select = o;
-          return {
-            eq: (k: string, v: unknown) => {
-              seen.eq = [k, v];
-              return {
-                gte: async (k2: string, v2: unknown) => {
-                  seen.gte = [k2, v2];
-                  return { count, error };
-                }
-              };
-            }
-          };
-        }
-      };
-    }
-  };
-  return { admin: admin as never, seen };
-}
-
-describe('checkReelLinkJob (the door)', () => {
-  const now = Date.parse('2026-11-29T14:00:00Z');
-
-  it('rebuilds the payload, keeps only a known language and dedupes by shortcode', async () => {
-    const { admin, seen } = counting(REEL_FETCH_DAILY_CAP - 1);
-    const out = await checkReelLinkJob(admin, { reel_url: `instagram.com/reels/${CODE}?igsh=x`, language: 'TA', caption: 'junk' }, { now });
+describe('checkReelLinkJob (the door, no database)', () => {
+  it('rebuilds the payload, keeps only a known language and dedupes by shortcode', () => {
+    const out = checkReelLinkJob({ reel_url: `instagram.com/reels/${CODE}?igsh=x`, language: 'TA', caption: 'junk' });
     expect(out).toEqual({ ok: true, payload: { reel_url: CANON, language: 'ta' }, dedupeKey: `reel:reel:${CODE}` });
-    expect(seen).toMatchObject({ table: 'ai_jobs', eq: ['job_type', REEL_LINK_TASK], gte: ['requested_at', '2026-11-28T18:30:00.000Z'] });
-    const own = await checkReelLinkJob(counting(0).admin, { reel_url: CANON, language: 'klingon' }, { now, dedupeKey: 'mine' });
+    const own = checkReelLinkJob({ reel_url: CANON, language: 'klingon' }, { dedupeKey: 'mine' });
     expect(own).toEqual({ ok: true, payload: { reel_url: CANON }, dedupeKey: 'mine' });
   });
 
-  it('refuses with 429 once today has 30 jobs', async () => {
-    const out = await checkReelLinkJob(counting(REEL_FETCH_DAILY_CAP).admin, { reel_url: CANON }, { now });
-    expect(out).toMatchObject({ ok: false, status: 429, code: 'daily_limit_reached' });
-    expect((out as { message: string }).message).toMatch(/upload this reel/);
-  });
-
-  it('fails closed when the count cannot be read', async () => {
-    expect(await checkReelLinkJob(counting(null, { message: 'x' }).admin, { reel_url: CANON }, { now })).toMatchObject({
-      ok: false,
-      status: 502
-    });
-  });
-
-  it('a bad link or any media is a 400 before counting', async () => {
-    const { admin, seen } = counting(0);
-    expect(await checkReelLinkJob(admin, { reel_url: 'https://evil.com/reel/abcdef/' })).toMatchObject({
-      status: 400,
-      code: 'reel_link_invalid'
-    });
-    expect(await checkReelLinkJob(admin, { reel_url: CANON, media: [{ url: 'https://x', kind: 'video' }] })).toMatchObject({
+  it('a bad link or any media is a 400', () => {
+    expect(checkReelLinkJob({ reel_url: 'https://evil.com/reel/abcdef/' })).toMatchObject({ status: 400, code: 'reel_link_invalid' });
+    expect(checkReelLinkJob({ reel_url: CANON, media: [{ url: 'https://x', kind: 'video' }] })).toMatchObject({
       status: 400,
       code: 'media_not_supported'
     });
-    expect(await checkReelLinkJob(admin, {})).toMatchObject({ code: 'reel_link_invalid' });
-    expect(seen.table).toBeUndefined();
+    expect(checkReelLinkJob({})).toMatchObject({ code: 'reel_link_invalid' });
+  });
+});
+
+describe('enqueueReelJob (count + insert in one locked call)', () => {
+  const args = { applicationId: 'a', appSlug: 'spotted', organizationId: 'o', payload: { reel_url: CANON }, dedupeKey: 'k' };
+  const rpcOf = (reply: { data?: unknown; error?: unknown }) => {
+    const seen: Array<[string, Record<string, unknown>]> = [];
+    return { seen, admin: { rpc: async (fn: string, p: Record<string, unknown>) => { seen.push([fn, p]); return reply; } } as never };
+  };
+
+  it('calls fn_ai_engine_enqueue_daily_capped with the cap of 30', async () => {
+    const { admin, seen } = rpcOf({ data: { ok: true, job_id: 'j', interactive: false }, error: null });
+    expect(await enqueueReelJob(admin, args)).toEqual({ ok: true, job_id: 'j', interactive: false });
+    expect(seen[0][0]).toBe('fn_ai_engine_enqueue_daily_capped');
+    expect(seen[0][1]).toMatchObject({ p_job_type: REEL_LINK_TASK, p_cap: REEL_FETCH_DAILY_CAP, p_dedupe_key: 'k', p_payload: { reel_url: CANON } });
+  });
+
+  it('passes the refusal on, and fails closed when the function is missing', async () => {
+    expect(await enqueueReelJob(rpcOf({ data: { ok: false, error: 'daily_limit_reached' }, error: null }).admin, args))
+      .toEqual({ ok: false, error: 'daily_limit_reached' });
+    expect(await enqueueReelJob(rpcOf({ data: null, error: { code: 'PGRST202', message: 'x' } }).admin, args))
+      .toEqual({ ok: false, error: 'cap_unavailable' });
+    await expect(enqueueReelJob(rpcOf({ data: null, error: { code: 'XX', message: 'boom' } }).admin, args)).rejects.toThrow(/boom/);
   });
 });
 
@@ -179,7 +146,13 @@ vi.mock('@supabase/supabase-js', () => ({
 }));
 vi.mock('@/lib/supabase/admin', () => ({
   createAdminClient: () => ({
-    from: () => ({ select: () => ({ eq: () => ({ gte: async () => ({ count: door.today, error: null }) }) }) })
+    // The capped enqueue: the database counts today's jobs under a lock.
+    rpc: async (fn: string, p: Record<string, unknown>) => {
+      if (fn !== 'fn_ai_engine_enqueue_daily_capped') return { data: null, error: { code: 'PGRST202', message: fn } };
+      if (door.today >= (p.p_cap as number)) return { data: { ok: false, error: 'daily_limit_reached' }, error: null };
+      door.enqueued.push({ jobType: p.p_job_type, payload: p.p_payload, dedupeKey: p.p_dedupe_key });
+      return { data: { ok: true, job_id: '11111111-2222-4333-8444-555555555555', interactive: false }, error: null };
+    }
   })
 }));
 vi.mock('@/lib/ai-engine/engine', async (orig) => ({
@@ -224,7 +197,9 @@ describe('POST /api/v1/public/ai/run for spotted.reel_from_link', () => {
     door.today = REEL_FETCH_DAILY_CAP;
     res = await send({ reel_url: CANON });
     expect(res.status).toBe(429);
-    expect((await res.json()).error.code).toBe('daily_limit_reached');
+    const body = await res.json();
+    expect(body.error.code).toBe('daily_limit_reached');
+    expect(body.error.message).toMatch(/upload this reel/);
     door.today = 0;
     door.settings = { enabled: true, allowed_tasks: ['spotted.reel_places'] };
     res = await send({ reel_url: CANON });
@@ -263,17 +238,47 @@ describe('drain: reel link and daily count', () => {
   });
 
   it('takeReelFetch counts per India day and stops at the cap', () => {
-    const store: Record<string, string> = {};
-    const io = { file: 'f', read: (f: string) => { if (!(f in store)) throw new Error('none'); return store[f]; }, write: (f: string, t: string) => { store[f] = t; } };
-    const day1 = Date.parse('2026-11-29T10:00:00Z');
-    for (let i = 0; i < 3; i++) expect(drain.takeReelFetch({ ...io, now: day1, cap: 3 })).toBe(true);
-    expect(drain.takeReelFetch({ ...io, now: day1, cap: 3 })).toBe(false);
-    expect(JSON.parse(store.f)).toEqual({ day: '2026-11-29', count: 3 });
-    // 19:00 UTC is already the 30th in India: a new day.
-    expect(drain.takeReelFetch({ ...io, now: Date.parse('2026-11-29T19:00:00Z'), cap: 3 })).toBe(true);
-    expect(JSON.parse(store.f)).toEqual({ day: '2026-11-30', count: 1 });
-    store.f = 'not json';
-    expect(drain.takeReelFetch({ ...io, now: day1, cap: 3 })).toBe(true);
+    const dir = mkdtempSync(join(tmpdir(), 'reel-count-'));
+    try {
+      const file = join(dir, 'reel-fetches.json');
+      const day1 = Date.parse('2026-11-29T10:00:00Z');
+      for (let i = 0; i < 3; i++) expect(drain.takeReelFetch({ file, now: day1, cap: 3 })).toBe(true);
+      expect(drain.takeReelFetch({ file, now: day1, cap: 3 })).toBe(false);
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ day: '2026-11-29', count: 3 });
+      // 19:00 UTC is already the 30th in India: a new day.
+      expect(drain.takeReelFetch({ file, now: Date.parse('2026-11-29T19:00:00Z'), cap: 3 })).toBe(true);
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ day: '2026-11-30', count: 1 });
+      writeFileSync(file, 'not json');
+      expect(drain.takeReelFetch({ file, now: day1, cap: 3 })).toBe(true);
+      // The lock file is gone after every count.
+      expect(readdirSync(dir)).toEqual(['reel-fetches.json']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('the count is taken under a lock file: a held lock waits, then refuses; a stale one is cleared', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'reel-lock-'));
+    try {
+      const file = join(dir, 'reel-fetches.json');
+      writeFileSync(`${file}.lock`, '');
+      expect(() => drain.withFileLock(file, () => 1, { waitMs: 120, staleMs: 60_000, stepMs: 20 })).toThrow(/stayed locked/);
+      // Same lock, but treated as stale (older than 0 ms): removed, and the count goes ahead.
+      expect(drain.withFileLock(file, () => 'ran', { waitMs: 120, staleMs: -1, stepMs: 20 })).toBe('ran');
+      expect(readdirSync(dir)).toEqual([]);
+      // Nested holders never both get in.
+      const order: string[] = [];
+      drain.withFileLock(file, () => {
+        order.push('outer');
+        expect(() => drain.withFileLock(file, () => order.push('inner'), { waitMs: 60, stepMs: 20 })).toThrow();
+      });
+      expect(order).toEqual(['outer']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('the cap and the limit refund rule are in the source', () => {
     expect(drain.REEL_DAILY_MAX).toBe(30);
     // The box env may only lower the cap (checked in the source: the value is read once at import).
     const src = readFileSync(join(ROOT, 'windows', 'jicate-ai-engine', 'jicate-ai-drain.mjs'), 'utf8');
@@ -343,14 +348,15 @@ describe('drain: runReelJob', () => {
       audio: { path: join(dir, 'voice.wav'), seconds: 30, cut: false } };
     const deps = {
       takeReelFetch: () => true,
+      toolsFlagMissing: () => false,
       scriptFor: () => ({ python: 'py', script: 'x' }),
       runScript: async (j: Record<string, any>, files: unknown[], _d: string, opts: Record<string, any>) => {
         calls.push({ step: j.runner_kind, files, opts, input: j.input });
         if (j.runner_kind === 'reel') return { answer: JSON.stringify(fetchOut) };
         return { answer: JSON.stringify({ text: 'butterbomb super', language: 'ta', engine: 'sarvam' }) };
       },
-      runWithAccounts: async (j: Record<string, any>, account: unknown, blocks: unknown[]) => {
-        calls.push({ step: 'claude', prompt: j.prompt, timeout: j.timeout_ms, blocks, account });
+      runWithAccounts: async (j: Record<string, any>, account: unknown, blocks: unknown[], opts: Record<string, unknown>) => {
+        calls.push({ step: 'claude', prompt: j.prompt, timeout: j.timeout_ms, blocks, account, opts });
         return { answer: modelAnswer, usage: { model_id: 'claude-sonnet' }, label: 'acct2' };
       },
       ...over
@@ -373,6 +379,8 @@ describe('drain: runReelJob', () => {
       expect(calls[2].prompt).toContain('butterbomb super');
       expect(calls[2].prompt).toContain('Ba Da Bom, Anna Nagar');
       expect(calls[2].timeout).toBeLessThanOrEqual(600_000);
+      // Claude must never fall back to running with the built-in tools loaded.
+      expect(calls[2].opts).toEqual({ strictTools: true });
       const answer = JSON.parse(out.answer);
       expect(answer).toMatchObject({ fetched: true, places: [{ name: 'Ba Da Bom' }], best_frame_index: 0, cover_jpeg_base64: JPEG.toString('base64') });
       expect(out.label).toBe('acct2');
@@ -411,6 +419,21 @@ describe('drain: runReelJob', () => {
         expect(JSON.parse(out.answer)).toEqual({ fetched: false, reason: 'please upload this reel', detail });
         expect(calls.some((c) => c.step === 'claude')).toBe(false);
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a box whose Claude CLI does not know --tools refuses reel jobs before fetching', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'reel-test-'));
+    try {
+      let took = 0;
+      const { deps, calls } = fakes(dir, { toolsFlagMissing: () => true, takeReelFetch: () => { took += 1; return true; } });
+      await expect(drain.runReelJob(job, null, dir, deps)).rejects.toMatchObject({ retry: false });
+      expect(took).toBe(0);
+      expect(calls).toHaveLength(0);
+      const src = readFileSync(join(ROOT, 'windows', 'jicate-ai-engine', 'jicate-ai-drain.mjs'), 'utf8');
+      expect(src).toMatch(/if \(strictTools\) throw new RunError/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -485,5 +508,25 @@ describe('20261129_spotted_reel_from_link.sql', () => {
     for (const before of ['20261129_ai_engine_runner_kinds.sql', '20261129_ai_engine_task_tools.sql', '20261129_spotted_ai_tasks.sql']) {
       expect(at('20261129_spotted_reel_from_link.sql')).toBeGreaterThan(at(before));
     }
+  });
+});
+
+describe('20261129_spotted_reel_from_link_cap.sql', () => {
+  const DIR = join(ROOT, 'supabase', 'migrations');
+  const sql = readFileSync(join(DIR, '20261129_spotted_reel_from_link_cap.sql'), 'utf8');
+  const code = sql.replace(/--.*$/gm, '');
+
+  it('adds one function that counts and enqueues under one advisory lock, add-only', () => {
+    expect([...code.matchAll(/CREATE OR REPLACE FUNCTION public\.(\w+)/g)].map((m) => m[1])).toEqual(['fn_ai_engine_enqueue_daily_capped']);
+    expect(code).not.toMatch(/\b(UPDATE|DELETE|DROP|ALTER|TRUNCATE|INSERT)\b/i);
+    const lock = code.indexOf('pg_advisory_xact_lock');
+    const count = code.indexOf('SELECT count(*)');
+    const enqueue = code.indexOf('RETURN public.fn_ai_engine_enqueue(');
+    expect(lock).toBeGreaterThan(-1);
+    expect(lock).toBeLessThan(count);
+    expect(count).toBeLessThan(enqueue);
+    expect(code).toMatch(/Asia\/Kolkata/);
+    expect(code).toMatch(/GRANT EXECUTE ON FUNCTION public\.fn_ai_engine_enqueue_daily_capped\(text, int, uuid, text, uuid, jsonb, text\) TO service_role/);
+    expect(code).toMatch(/REVOKE ALL ON FUNCTION public\.fn_ai_engine_enqueue_daily_capped[^;]*FROM PUBLIC, anon, authenticated/);
   });
 });

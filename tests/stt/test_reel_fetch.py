@@ -17,7 +17,7 @@ CDN = "https://scontent-maa2-1.cdninstagram.com/v/t66/abc.mp4?oh=x"
 
 
 def fmt(fid, v="avc1", a="mp4a", h=1280, size=None, url=CDN):
-    f = {"format_id": fid, "url": url, "vcodec": v, "acodec": a, "height": h}
+    f = {"format_id": fid, "url": url, "vcodec": v, "acodec": a, "height": h, "protocol": "https"}
     if size is not None:
         f["filesize"] = size
     return f
@@ -120,6 +120,14 @@ class FormatTests(unittest.TestCase):
             r.pick_formats({"formats": []})
         self.assertEqual(e.exception.detail, "no_video")
 
+    def test_only_plain_https_files(self):
+        # HLS / DASH pieces or plain http are never picked, even on a CDN host.
+        for proto in ("m3u8_native", "http_dash_segments", "http", None):
+            f = fmt("x")
+            f["protocol"] = proto
+            with self.assertRaises(r.NotFetched):
+                r.pick_formats({"formats": [f]})
+
     def test_frame_times(self):
         self.assertEqual(r.frame_times(40), [5.0, 15.0, 25.0, 35.0])
         self.assertEqual(r.frame_times(None), [0.0])
@@ -158,6 +166,18 @@ class RunTests(unittest.TestCase):
         out, _ = run(f)
         self.assertEqual(out, {"fetched": False, "detail": "too_long"})
         self.assertFalse(any(c[0] == "download" for c in f.calls))
+
+    def test_unknown_length_is_refused_before_download(self):
+        for dur in (None, 0, "long"):
+            f = Fakes(info={"duration": dur, "formats": [fmt("both")]})
+            out, _ = run(f)
+            self.assertEqual(out, {"fetched": False, "detail": "unknown_length"})
+            self.assertFalse(any(c[0] == "download" for c in f.calls))
+
+    def test_download_has_a_size_hook_for_streams_without_a_length(self):
+        src = open(r.__file__, encoding="utf-8").read()
+        self.assertIn("progress_hooks=[stop_when_too_big]", src)
+        self.assertIn('raise NotFetched("too_big")', src)
 
     def test_post_with_several_items_takes_the_first_video(self):
         f = Fakes(info={"_type": "playlist", "entries": [{"formats": [fmt("first")], "duration": 5}, {"formats": [fmt("second")]}]})

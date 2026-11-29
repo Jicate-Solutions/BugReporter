@@ -17,9 +17,10 @@ written "Ba Da Bom").
 |---|---|
 | Only instagram.com `/reel/`, `/reels/`, `/p/` links; rebuilt from the shortcode (no other host, port, user@ or path can be fetched) | door (`lib/ai-engine/reel-link.ts`) and box (`reelTarget` in the drain, `reel_url` in reel_fetch.py) |
 | Public reels only: no sign-in, no cookies, no .netrc, no cache, Instagram extractor only | reel_fetch.py `ydl_options` |
-| 30 jobs per India day across all apps (429 `daily_limit_reached`) | door |
-| 30 real fetches per India day on the box, retries included | drain, `reel-fetches.json` next to the drain |
-| Reel at most 180 s and 50 MB (checked from metadata before download, again on the file); media only from `*.cdninstagram.com` / `*.fbcdn.net` | reel_fetch.py |
+| 30 jobs per India day across all apps (429 `daily_limit_reached`), counted and queued in one locked database call | door + `fn_ai_engine_enqueue_daily_capped` |
+| 30 real fetches per India day on the box, retries included, under a lock file | drain, `reel-fetches.json` (+ `.lock`) next to the drain |
+| Reel at most 180 s (no stated length = refused) and 50 MB (declared size, a download hook for streams with no length, and the file); plain https files only, from `*.cdninstagram.com` / `*.fbcdn.net` | reel_fetch.py |
+| A box whose Claude CLI does not know `--tools` refuses reel jobs (never runs with built-in tools loaded) | drain |
 | Time: fetch 150 s, voice-over 180 s, Claude the rest of 600 s | drain |
 | A Claude limit hit is NOT refunded for this task (each try fetches again), so one reel costs at most 3 fetches | drain |
 | Cover sent back: the chosen frame's 360 px copy, at most 100 KB, dropped if the answer would pass 190,000 characters | drain |
@@ -48,7 +49,8 @@ written "Ba Da Bom").
    The frames go to Claude as pictures, so this task also needs unknown U1 from
    #107 proven on Box 2: `SELFTEST=image node jicate-ai-drain.mjs` must answer "red".
 6. **Tower database** (needs his word): apply `supabase/migrations/20261129_spotted_reel_from_link.sql`
-   (one new row, switched off). Then add `spotted.reel_from_link` to the Spotted
+   (one new row, switched off) and `20261129_spotted_reel_from_link_cap.sql` (one new function,
+   the locked daily cap; without it the door refuses every reel job). Then add `spotted.reel_from_link` to the Spotted
    app's `settings.ai.allowed_tasks` only.
 7. **Switch-on rule:** every live worker shows a non-NULL `ai_runners.kinds` (no old
    drain can take a `reel` job), then set `enabled = true` on the row and send one
