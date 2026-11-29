@@ -1,8 +1,10 @@
 @echo off
 REM Box 2 bug fixer desk - starts the long-running Claude Code desk in this folder.
 REM The Director runs this himself, in a console on Box 2 (Chrome Remote Desktop).
-REM It uses the box's own Claude Max sign-in and the gh sign-in made with
-REM "gh auth login". No key or token is typed here.
+REM It uses the box's own Claude sign-in (if it says "not logged in" or the login
+REM expired, type /login in this window and sign in in the browser) and the gh
+REM sign-in made with "gh auth login" + "gh auth setup-git". No key is typed here.
+REM The box's own sign-in is also the "default" account of the four AI workers.
 REM
 REM --setting-sources project,local : this folder's rules and guard only, not the
 REM                                   box's own user settings (Box 2's saved default is

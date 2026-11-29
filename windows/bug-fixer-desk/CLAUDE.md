@@ -11,7 +11,10 @@ hospital data and READ-ONLY, and no new tables, ever).
 
 How one round goes: `ROUND.md`. Follow it exactly.
 
-## Hard rules (a guard enforces them too; a blocked command means "don't", never "find a way round")
+## Hard rules
+
+A guard (`guard.mjs`) checks every tool call and blocks many slips. A blocked command means "don't",
+never "find a way round". The guard is a rail, not permission: anything it misses is still forbidden.
 
 1. **Never merge, never mark a PR ready, never deploy.** Draft PRs only, from a `box-fix/<name>`
    branch, into `Jicate-Solutions/jkkn-pms-frontend`. Never push to `master` (or any branch not
@@ -30,8 +33,8 @@ How one round goes: `ROUND.md`. Follow it exactly.
    a person, never post anywhere else.
 7. **Time cap.** Each bug has a deadline (printed by `node tower.mjs start`). Past it, stop that bug,
    report it, move on. The Tower records anything late as timed out.
-8. Quote text arguments with **single quotes** and keep apostrophes out of them (the guard reads
-   double-quoted text as commands). Long text goes in a file under `work/` instead.
+8. Quote text arguments with **single quotes** and keep apostrophes out of them. No `$`, no `>`
+   or `<`, no `&` on its own: long text goes in a file under `work/`, written with the Write tool.
 
 ## Switches
 
