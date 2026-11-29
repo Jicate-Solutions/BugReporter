@@ -10,9 +10,11 @@
  * Both carry account: { use, fallback } — which Claude account label this
  * worker should run on (null = the box's own sign-in) and whether to fall back.
  *
- * Body (optional): { accounts: ["acct2", ...], host } — the account labels the
- * worker holds (names only; keys never leave the box) and its computer name.
- * Stored for the AI Routines page.
+ * Body (optional): { accounts: ["acct2", ...], host, kinds } — the account labels the
+ * worker holds (names only; keys never leave the box), its computer name, and
+ * (new drain) the kinds of job it can run, e.g. ["claude","stt"]. Stored for
+ * the AI Routines page. With kinds the claim only hands out jobs of those kinds
+ * (fn_ai_engine_claim_v2); without, the old claim as before.
  *
  * account 'auto': the Tower picks, among the worker's labels plus "default",
  * the highest-priority account that still has allowance (both windows under
@@ -38,7 +40,11 @@ export const dynamic = 'force-dynamic';
 const bodySchema = z
   .object({
     accounts: z.array(z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/)).max(20).optional(),
-    host: z.string().max(100).optional()
+    host: z.string().max(100).optional(),
+    // What this worker can run (drain since 29 Nov 2026): 'claude' and/or script
+    // kinds such as 'stt'. Present = claim through fn_ai_engine_claim_v2.
+    // Same shape as ai_tasks_runner_kind_check (RUNNER_KIND_RE in lib/ai-engine/engine.ts).
+    kinds: z.array(z.string().regex(/^[a-z][a-z0-9_-]{1,30}$/)).min(1).max(10).optional()
   })
   .catch({});
 
@@ -50,7 +56,7 @@ export async function POST(request: NextRequest) {
   const body = bodySchema.parse(await request.json().catch(() => ({})));
 
   try {
-    const claimed = await claimEngineJob(admin, auth.runner);
+    const claimed = await claimEngineJob(admin, auth.runner, body.kinds);
     const { account_pin: pin = null, ...job } = claimed ?? { account_pin: null };
     // After the claim, which has upserted this runner's heartbeat row.
     const [{ data: r }, { data: sec }] = await Promise.all([

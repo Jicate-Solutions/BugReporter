@@ -379,6 +379,12 @@ export const BOX_KEY_TARGETS = [
     file: 'C:\\jicate-ai\\build-worker\\build-worker.env',
     name: 'BUILD_GITHUB_TOKEN',
   },
+  {
+    box: 'DESKTOP-1LB1FCS',
+    id: 'stt-sarvam-api-key',
+    file: 'C:\\jicate-ai\\stt\\stt.env',
+    name: 'SARVAM_API_KEY',
+  },
 ];
 /** Same rule as the Tower: one env line, no quoting needed. */
 export const BOX_KEY_VALUE = /^[!%&()*+,\-./0-9:;<=>?@A-Z[\]^_a-z{|}~]{8,1000}$/;

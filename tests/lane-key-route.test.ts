@@ -421,6 +421,24 @@ describe('job routes refuse a lane token', () => {
     );
     expect(res.status).toBe(200);
   });
+
+  it('a worker\'s kinds reach the claim (v2); none = the old claim', async () => {
+    const { claimEngineJob } = await import('@/lib/ai-engine/engine');
+    const spy = vi.mocked(claimEngineJob);
+    spy.mockClear();
+    const claim = (body: unknown) =>
+      CLAIM(
+        new NextRequest('https://tower.example.com/api/internal/ai-engine/claim', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${WORKER}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        })
+      );
+    await claim({ kinds: ['claude', 'stt'] });
+    await claim({});
+    await claim({ kinds: ['Bad Kind'] });
+    expect(spy.mock.calls.map((c) => c[2])).toEqual([['claude', 'stt'], undefined, undefined]);
+  });
 });
 
 describe('chooseLaneAccount', () => {

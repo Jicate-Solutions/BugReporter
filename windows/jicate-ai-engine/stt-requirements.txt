@@ -1,0 +1,12 @@
+# Speech-to-text venv on Box 2 (C:\jicate-ai\stt venv), for transcribe.py.
+# Install with:  <venv>\Scripts\python.exe -m pip install -r stt-requirements.txt
+# (a box step: needs the Director's word).
+#
+# faster-whisper 1.2.1 opens audio with av.open(..., metadata_errors="ignore").
+# PyAV 19 removed that argument, so 1.2.1 + av 19.0.2 fails every decode with
+# "open() got an unexpected keyword argument 'metadata_errors'" (seen on Box 2,
+# 29 Nov 2026, and reproduced on a Mac). av 16.0.1 (Oct 2025, the release
+# current when faster-whisper 1.2.1 shipped) decodes fine with it; it has
+# Windows wheels for Python 3.10-3.14.
+faster-whisper==1.2.1
+av==16.0.1

@@ -49,14 +49,47 @@
 // the Control Tower says which one to use and whether to fall back to the
 // others when an account hits its limit or its key stops working.
 //
+// MEDIA BY LINK (spotted plan PR-A, 29 Nov 2026): a job may carry `media`
+// links (https, on the app's own storage, checked by the Control Tower). Each
+// is downloaded into a per-job temp folder (at most 5 MB, 20 s timeout, no
+// redirects; the folder is deleted in a finally) and images go to Claude as
+// image blocks through `--input-format stream-json`, still with no tools.
+// UNPROVEN (unknown U1): headless image input on Box 2. Prove it with
+// SELFTEST=image before switching on any task that sends pictures. If Claude
+// refuses the images, the job fails at once with IMAGE_INPUT_REFUSED (no retry).
+// Links are signed: they are never logged and never put in the prompt.
+//
+// SCRIPT KINDS (spotted plan PR-B, 29 Nov 2026): a task whose runner_kind is
+// not 'claude' runs a named local script instead of Claude. The names live in
+// SCRIPT_KINDS below, never in the database: 'stt' runs transcribe.py
+// (Sarvam speech-to-text first; faster-whisper small for clips the app says
+// are English and as the fallback; the Sarvam key comes from
+// C:\jicate-ai\stt\stt.env, written by the box agent) with the whisper venv's python. The worker tells the
+// Control Tower which kinds it can run (`kinds` on every claim) and only gets
+// jobs of those kinds. KINDS=claude,stt (process env) overrides what it finds.
+// The script gets ONE argument, the job's input file (input.json in the
+// per-job temp folder: the payload without links, plus the downloaded media
+// paths), and prints ONE JSON object. Exit 3 = bad input (no retry); any
+// other failure, including exit 4 (audio could not be decoded), is retried.
+//
+// TOOLS (spotted plan PR-C, 29 Nov 2026): a task may list tools (ai_tasks.tools).
+// Only TOOL_ALLOWLIST below may be turned on, and today that is WebSearch
+// alone; a job asking for any other tool is refused. With tools on, every
+// other built-in tool is also named in --disallowedTools, so WebFetch, Read,
+// Bash and the file tools stay off. UNPROVEN (unknown U2): WebSearch in
+// `claude -p` on the Max seat. Prove it with SELFTEST=websearch first.
+//
 // USAGE
 //   SELFTEST=1 node jicate-ai-drain.mjs  # one local "pong" through claude, no server
+//   SELFTEST=image node jicate-ai-drain.mjs  # one tiny red picture through claude (proves U1)
+//   SELFTEST=websearch node jicate-ai-drain.mjs  # one web search through claude (proves U2)
 //   ONESHOT=1 node jicate-ai-drain.mjs   # take at most one job, then exit
 //   node jicate-ai-drain.mjs             # forever loop (Task Scheduler)
+//   JICATE_AI_DRAIN_NO_MAIN=1            # import only (tests); nothing runs
 // ============================================================================
 
 import { execFile } from 'node:child_process';
-import { readFileSync, mkdirSync, readdirSync } from 'node:fs';
+import { readFileSync, mkdirSync, readdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve, join } from 'node:path';
 import { tmpdir, hostname } from 'node:os';
@@ -107,12 +140,21 @@ const COOLDOWN_LIMIT_MS = 30 * 60_000;
 const COOLDOWN_AUTH_MS = 6 * 60 * 60_000;
 const cooling = new Map(); // label -> until (ms)
 let noEffortFlag = false;   // set once if this box's CLI rejects --effort
+let noToolsFlag = false;    // set once if this box's CLI rejects --tools (older than 2.1)
 let centralLabels = [];     // accounts whose key the Control Tower holds
 const keyCache = new Map(); // label -> { key, at } (memory only, 10 min)
 
-const SELFTEST   = process.env.SELFTEST === '1';
+const SELFTEST   = ['1', 'image', 'websearch'].includes(process.env.SELFTEST || '');
+const NO_MAIN    = process.env.JICATE_AI_DRAIN_NO_MAIN === '1';
 
-if (!SELFTEST && (!BASE || !TOKEN)) {
+// Media by link (PR-A). Per item, and all images of one job together (base64
+// adds a third, and one Claude request must stay well under its size limit).
+export const MEDIA_MAX_BYTES = 5 * 1024 * 1024;
+export const MEDIA_MAX_ITEMS = 6;
+export const MEDIA_TIMEOUT_MS = 20_000;
+export const IMAGE_TOTAL_MAX_BYTES = 15 * 1024 * 1024;
+
+if (!NO_MAIN && !SELFTEST && (!BASE || !TOKEN)) {
   console.error(`[jicate-ai] missing JICATE_AI_URL or JICATE_AI_RUNNER_TOKEN (looked in ${ENV_FILE})`);
   process.exit(1);
 }
@@ -140,7 +182,7 @@ async function post(path, body) {
   return data;
 }
 
-class RunError extends Error {
+export class RunError extends Error {
   constructor(message, { retry = false, rateLimited = false, authFailed = false } = {}) {
     super(message);
     this.retry = retry;
@@ -210,26 +252,269 @@ async function envFor(label) {
   return env;
 }
 
+// ── media by link ───────────────────────────────────────────────────────────
+
+/** The picture type Claude accepts, from the file's first bytes; null for anything else. */
+export function sniffImageType(buf) {
+  if (!buf || buf.length < 12) return null;
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf.subarray(0, 4).toString('latin1') === 'GIF8') return 'image/gif';
+  if (buf.subarray(0, 4).toString('latin1') === 'RIFF' && buf.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp';
+  return null;
+}
+
+const MEDIA_EXT = { image: 'img', audio: 'audio', video: 'video' };
+
 /**
- * One headless Claude call on the Max seat. No tools, no MCP, no hooks, no
- * skills, no transcript on disk. Returns { answer, usage }.
+ * Download a job's media into `dir` (a per-job temp folder the caller deletes).
+ * File names are made here (media-0.audio ...), never taken from the link.
+ * Fails without retry when the link is refused or gone (it will not get
+ * better), the file is too big, or the link is not https; with retry on a
+ * network hiccup or a server error. Never puts the link in an error.
+ * Returns [{ index, kind, path, bytes, contentType }].
  */
-async function runClaude(job, label = 'default') {
-  mkdirSync(SANDBOX, { recursive: true });
-  const env = await envFor(label);
+export async function downloadMedia(items, dir, { fetchImpl = fetch, maxBytes = MEDIA_MAX_BYTES, timeoutMs = MEDIA_TIMEOUT_MS } = {}) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  if (items.length > MEDIA_MAX_ITEMS) throw new RunError(`job has ${items.length} media items; at most ${MEDIA_MAX_ITEMS}`);
+  const out = [];
+  for (const [index, item] of items.entries()) {
+    const at = `media[${index}]`;
+    if (!item || typeof item.url !== 'string' || !item.url.startsWith('https://') || !MEDIA_EXT[item.kind]) {
+      throw new RunError(`${at}: not an https media link of a known kind`);
+    }
+    let r;
+    try {
+      r = await fetchImpl(item.url, { redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
+    } catch (e) {
+      const timedOut = e?.name === 'TimeoutError' || e?.name === 'AbortError';
+      throw new RunError(`${at}: download ${timedOut ? `took longer than ${timeoutMs / 1000}s` : 'failed (network or redirect)'}`, { retry: true });
+    }
+    if (!r.ok) {
+      // 4xx: refused, expired or gone. A retry would get the same answer.
+      throw new RunError(`${at}: download refused with HTTP ${r.status}`, { retry: r.status >= 500 || r.status === 429 });
+    }
+    const declared = Number(r.headers?.get?.('content-length'));
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new RunError(`${at}: file is ${declared} bytes; the limit is ${maxBytes}`);
+    }
+    const chunks = [];
+    let bytes = 0;
+    try {
+      for await (const chunk of r.body ?? []) {
+        bytes += chunk.length;
+        if (bytes > maxBytes) throw new RunError(`${at}: file is larger than ${maxBytes} bytes`);
+        chunks.push(chunk);
+      }
+    } catch (e) {
+      if (e instanceof RunError) throw e;
+      throw new RunError(`${at}: download broke off`, { retry: true });
+    }
+    if (bytes === 0) throw new RunError(`${at}: file is empty`);
+    const path = join(dir, `media-${index}.${MEDIA_EXT[item.kind]}`);
+    writeFileSync(path, Buffer.concat(chunks.map((c) => Buffer.from(c))));
+    out.push({ index, kind: item.kind, path, bytes, contentType: r.headers?.get?.('content-type') || null });
+  }
+  return out;
+}
+
+/**
+ * Claude image blocks for the downloaded images, in order. Only PNG, JPEG,
+ * GIF and WebP (checked from the bytes, not the link or the header).
+ */
+export function imageBlocks(files, { readImpl = readFileSync, totalMax = IMAGE_TOTAL_MAX_BYTES } = {}) {
+  const blocks = [];
+  let total = 0;
+  for (const f of files) {
+    if (f.kind !== 'image') continue;
+    const buf = readImpl(f.path);
+    const mediaType = sniffImageType(buf);
+    if (!mediaType) throw new RunError(`media[${f.index}]: not a PNG, JPEG, GIF or WebP picture`);
+    total += buf.length;
+    if (total > totalMax) throw new RunError(`the job's pictures add up to more than ${totalMax} bytes`);
+    blocks.push({ type: 'image', source: { type: 'base64', media_type: mediaType, data: buf.toString('base64') } });
+  }
+  return blocks;
+}
+
+/** What goes to claude's stdin: the plain prompt, or one stream-json user message with the pictures. */
+export function stdinFor(prompt, blocks) {
+  if (!blocks || blocks.length === 0) return prompt;
+  return JSON.stringify({
+    type: 'user',
+    message: { role: 'user', content: [{ type: 'text', text: prompt }, ...blocks] },
+  }) + '\n';
+}
+
+// Claude refusing the picture input itself (U1 not available on this box).
+const IMAGE_REFUSED_RE = /image|input.?format|stream-json|content block|media.?type|invalid.*(message|input)/i;
+
+// ── per-task tools ───────────────────────────────────────────────────────────
+
+/** The only tools a job may turn on. Keep in step with ENGINE_TOOL_ALLOWLIST (lib/ai-engine/engine.ts). */
+export const TOOL_ALLOWLIST = new Set(['WebSearch']);
+/** Named off whenever a job has tools, so nothing but the allowed ones can run. */
+export const TOOLS_ALWAYS_OFF = [
+  'Bash', 'BashOutput', 'KillShell', 'Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'NotebookRead',
+  'Glob', 'Grep', 'LS', 'WebFetch', 'Task', 'Agent', 'TodoWrite',
+];
+
+/** The job's tools, checked against TOOL_ALLOWLIST. Any other tool fails the job (no retry). */
+export function toolsFor(job) {
+  if (job?.tools === undefined || job?.tools === null) return [];
+  if (!Array.isArray(job.tools)) throw new RunError('job tools must be a list');
+  const bad = job.tools.filter((t) => typeof t !== 'string' || !TOOL_ALLOWLIST.has(t));
+  if (bad.length) throw new RunError(`tool not allowed on this box: ${String(bad[0]).slice(0, 40)}`);
+  return [...new Set(job.tools)];
+}
+
+/** The command-line flags for one run. Pure, so the lockdown can be tested. */
+export function claudeArgs(job, { images = false, noEffort = false, tools = [], noToolsFlag: noTools = false } = {}) {
   const args = [
     '-p', '--model', job.model, '--output-format', 'stream-json', '--verbose',
     '--restricted',              // ignore project/local settings and hooks
     '--strict-mcp-config',       // no MCP servers
     '--no-session-persistence',  // no transcript on disk
     '--disable-slash-commands',  // no skills
-    '--allowedTools', '',        // pure text: no files, no shell, no network
   ];
+  const on = tools.filter((t) => TOOL_ALLOWLIST.has(t));
+  // --tools decides which built-in tools are LOADED at all ("" = none). Without
+  // it, --allowedTools '' still loads Read, Edit, Write, Task and others (seen
+  // on Box 2 and on the Mac, 29 Nov 2026); they only lack auto-approval.
+  if (!noTools) args.push('--tools', on.join(','));
+  if (on.length) {
+    // Only the allow-listed tools this task asked for; every other tool named off.
+    args.push('--allowedTools', on.join(','), '--disallowedTools', TOOLS_ALWAYS_OFF.join(','));
+  } else {
+    args.push('--allowedTools', '');   // pure text: no files, no shell, no network
+  }
+  // Pictures arrive as one stream-json message on stdin. Still no tools: the
+  // Read tool stays off, so a caption cannot make the model open files here.
+  if (images) args.push('--input-format', 'stream-json');
   // Effort chosen per task on the AI Models page; skipped when the CLI on this
   // box is too old to know the flag (see runWithAccounts).
-  if (job.effort && /^(low|medium|high|xhigh|max)$/.test(job.effort) && !noEffortFlag) {
+  if (job.effort && /^(low|medium|high|xhigh|max)$/.test(job.effort) && !noEffort) {
     args.push('--effort', job.effort);
   }
+  return args;
+}
+
+// ── script kinds ─────────────────────────────────────────────────────────────
+
+const STT_DIR = 'C:\\jicate-ai\\stt';
+/**
+ * Named local scripts. A job can only pick a kind; the program and the script
+ * path come from here (or from this box's process env), never from a job.
+ * The venv path is not certain (the brief says C:\jicate-ai\stt\venv, the
+ * research found packages under C:\jicate-ai\stt itself), so both are tried.
+ */
+export const SCRIPT_KINDS = {
+  stt: {
+    python: [
+      process.env.STT_PYTHON,
+      `${STT_DIR}\\venv\\Scripts\\python.exe`,
+      `${STT_DIR}\\Scripts\\python.exe`,
+    ].filter(Boolean),
+    script: process.env.STT_SCRIPT || `${STT_DIR}\\transcribe.py`,
+  },
+};
+export const CLAUDE_KIND = 'claude';
+const KIND_RE = /^[a-z][a-z0-9_-]{1,30}$/;
+// Exit code a script uses for input it can never handle (no retry).
+export const SCRIPT_BAD_INPUT = 3;
+
+/** How to run one script kind on this box, or null when it is not installed here. */
+export function scriptFor(kind, { exists = existsSync, kinds = SCRIPT_KINDS } = {}) {
+  const k = Object.prototype.hasOwnProperty.call(kinds, kind) ? kinds[kind] : null;
+  if (!k) return null;
+  const python = k.python.find((p) => exists(p));
+  if (!python || !exists(k.script)) return null;
+  return { python, script: k.script };
+}
+
+/**
+ * The kinds this worker can run: always 'claude', plus every script kind whose
+ * program and script are both on this box. KINDS (comma list) overrides, but
+ * can only name kinds this file knows.
+ */
+export function detectKinds({ env = process.env, exists = existsSync, kinds = SCRIPT_KINDS } = {}) {
+  const known = [CLAUDE_KIND, ...Object.keys(kinds)];
+  if (env.KINDS) {
+    const asked = String(env.KINDS).split(',').map((x) => x.trim()).filter((x) => KIND_RE.test(x) && known.includes(x));
+    const ok = asked.filter((x) => x === CLAUDE_KIND || scriptFor(x, { exists, kinds }));
+    if (ok.length) return [...new Set(ok)];
+  }
+  return [CLAUDE_KIND, ...Object.keys(kinds).filter((x) => scriptFor(x, { exists, kinds }))];
+}
+
+/** The script's environment: this box's, minus every Claude / Tower secret. */
+export function scriptEnv(env = process.env) {
+  const out = { ...env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' };
+  for (const key of Object.keys(out)) {
+    if (/^(CLAUDE_CODE_OAUTH_TOKEN|JICATE_AI_RUNNER_TOKEN|ANTHROPIC_.*)$/i.test(key)) delete out[key];
+  }
+  return out;
+}
+
+/** The script's answer: the last line of stdout that is a JSON object, as a JSON string. */
+export function parseScriptOutput(stdout) {
+  const lines = String(stdout ?? '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean).reverse();
+  for (const line of lines) {
+    if (!line.startsWith('{')) continue;
+    try {
+      const o = JSON.parse(line);
+      if (o && typeof o === 'object' && !Array.isArray(o)) return JSON.stringify(o);
+    } catch { /* keep looking */ }
+  }
+  throw new RunError('script printed no JSON object', { retry: true });
+}
+
+/**
+ * Run one script job. Writes input.json into the job folder and runs
+ * `<python> <script> <input.json>` with an argument list (no shell). Returns
+ * { answer, usage } like runClaude; usage.model_id is the script's `engine`.
+ */
+export async function runScript(job, files, jobDir, { execImpl = execFile, exists = existsSync } = {}) {
+  const how = scriptFor(job.runner_kind, { exists });
+  if (!how) throw new RunError(`kind ${job.runner_kind} is not installed on this box`, { retry: true });
+  const inputPath = join(jobDir, 'input.json');
+  writeFileSync(inputPath, JSON.stringify({
+    job_type: job.job_type,
+    input: job.input && typeof job.input === 'object' ? job.input : {},
+    media: files.map((f) => ({ index: f.index, kind: f.kind, path: f.path, bytes: f.bytes, content_type: f.contentType })),
+  }));
+  const timeout = Math.max(10_000, Number(job.timeout_ms) || 120_000);
+  return new Promise((resolvePromise, reject) => {
+    execImpl(
+      how.python, [how.script, inputPath],
+      { cwd: jobDir, env: scriptEnv(), timeout, maxBuffer: 16 * 1024 * 1024, killSignal: 'SIGKILL', windowsHide: true },
+      (err, stdout, stderr) => {
+        if (err && err.killed) return reject(new RunError(`script timed out after ${timeout} ms`, { retry: true }));
+        if (err) {
+          const why = redactReason(String(stderr || err.message || '').split(/\r?\n/).filter(Boolean).slice(-3).join(' '));
+          return reject(new RunError(`script failed (exit ${err.code}): ${why}`, { retry: err.code !== SCRIPT_BAD_INPUT }));
+        }
+        try {
+          const answer = parseScriptOutput(stdout);
+          const engine = JSON.parse(answer).engine;
+          resolvePromise({ answer, usage: { model_id: typeof engine === 'string' ? engine.slice(0, 100) : job.runner_kind } });
+        } catch (e) {
+          reject(e);
+        }
+      },
+    );
+  });
+}
+
+/**
+ * One headless Claude call on the Max seat. No tools, no MCP, no hooks, no
+ * skills, no transcript on disk. Returns { answer, usage }.
+ */
+async function runClaude(job, label = 'default', blocks = []) {
+  mkdirSync(SANDBOX, { recursive: true });
+  const env = await envFor(label);
+  const images = blocks.length > 0;
+  const args = claudeArgs(job, { images, noEffort: noEffortFlag, tools: toolsFor(job), noToolsFlag });
   const timeout = Math.max(10_000, Number(job.timeout_ms) || 120_000);
   return new Promise((resolvePromise, reject) => {
     const child = execFile(
@@ -244,12 +529,16 @@ async function runClaude(job, label = 'default') {
         // weekly allowance used (older CLIs may not send it).
         let d = null;
         let rl = null;
+        const toolsUsed = [];
         for (const line of String(stdout).split(/\r?\n/)) {
           if (!line.startsWith('{')) continue;
           let o;
           try { o = JSON.parse(line); } catch { continue; }
           if (o.type === 'result') d = o;
           else if (o.type === 'rate_limit_event') rl = o.rate_limit_info;
+          else if (o.type === 'assistant' && Array.isArray(o.message?.content)) {
+            for (const c of o.message.content) if (c?.type === 'tool_use' && typeof c.name === 'string') toolsUsed.push(c.name);
+          }
         }
         const w = rl?.unifiedWindows;
         const limits = w ? {
@@ -261,9 +550,12 @@ async function runClaude(job, label = 'default') {
         } : null;
         if (!d) {
           const msg = String(stderr || err?.message || stdout || 'no output').slice(0, 300);
-          return reject(new RunError(`claude failed: ${msg}`, {
-            retry: true, rateLimited: RATE_LIMIT_RE.test(msg), authFailed: AUTH_FAIL_RE.test(msg),
-          }));
+          const rateLimited = RATE_LIMIT_RE.test(msg);
+          const authFailed = AUTH_FAIL_RE.test(msg);
+          if (images && !rateLimited && !authFailed && IMAGE_REFUSED_RE.test(msg)) {
+            return reject(new RunError(`IMAGE_INPUT_REFUSED: this box's Claude would not take the pictures (unknown U1): ${msg}`));
+          }
+          return reject(new RunError(`claude failed: ${msg}`, { retry: true, rateLimited, authFailed }));
         }
         // modelUsage also lists the CLI's side-work model (Haiku), in no fixed
         // order. Record the model asked for, else the one that wrote the most.
@@ -285,6 +577,12 @@ async function runClaude(job, label = 'default') {
         if (d.is_error) {
           const msg = String(d.result ?? d.subtype ?? 'error').slice(0, 300);
           const limited = RATE_LIMIT_RE.test(msg);
+          if (images && !limited && !AUTH_FAIL_RE.test(msg) && IMAGE_REFUSED_RE.test(msg)) {
+            return reject(Object.assign(
+              new RunError(`IMAGE_INPUT_REFUSED: this box's Claude would not take the pictures (unknown U1): ${msg}`),
+              { usage },
+            ));
+          }
           return reject(Object.assign(
             new RunError(`claude error: ${msg}`, {
               retry: true, rateLimited: limited, authFailed: !limited && AUTH_FAIL_RE.test(msg),
@@ -292,10 +590,10 @@ async function runClaude(job, label = 'default') {
             { usage },
           ));
         }
-        resolvePromise({ answer: String(d.result ?? '').trim(), usage });
+        resolvePromise({ answer: String(d.result ?? '').trim(), usage, toolsUsed });
       },
     );
-    child.stdin.end(job.prompt);
+    child.stdin.end(stdinFor(job.prompt, blocks));
   });
 }
 
@@ -312,9 +610,11 @@ function clearCooling(label) {
  * account when one hits its limit or its key fails. Order: chosen, the other
  * extra accounts, then the box's own sign-in. Returns { answer, usage, label }.
  */
-async function runWithAccounts(job, choice) {
+async function runWithAccounts(job, choice, blocks = [], { noDefault = false } = {}) {
   const chosen = choice?.use && LABEL_RE.test(choice.use) ? choice.use : 'default';
-  const all = [chosen, ...listAccounts(), ...centralLabels, 'default'].filter((l, i, a) => a.indexOf(l) === i);
+  const all = [chosen, ...listAccounts(), ...centralLabels, 'default']
+    .filter((l, i, a) => a.indexOf(l) === i)
+    .filter((l) => !noDefault || l !== 'default' || chosen === 'default');
   const order = choice?.fallback === false ? [chosen] : all;
   const now = Date.now();
   const ready = order.filter((l) => !(cooling.get(l) > now));
@@ -322,15 +622,26 @@ async function runWithAccounts(job, choice) {
   let lastErr;
   for (const label of tryList) {
     try {
-      const out = await runClaude(job, label);
+      const out = await runClaude(job, label, blocks);
       clearCooling(label);
       return { ...out, label };
     } catch (e) {
+      if (!noToolsFlag && /unknown option.*--tools\b/i.test(String(e?.message))) {
+        noToolsFlag = true;
+        logErr('this Claude CLI does not know --tools; built-in tools stay LOADED (only not approved). Update the CLI on this box.');
+        try {
+          const out = await runClaude(job, label, blocks);
+          clearCooling(label);
+          return { ...out, label };
+        } catch (e2) {
+          e = e2;
+        }
+      }
       if (!noEffortFlag && job.effort && /unknown option.*effort/i.test(String(e?.message))) {
         noEffortFlag = true;
         logErr('this Claude CLI does not know --effort; running without it from now on');
         try {
-          const out = await runClaude(job, label);
+          const out = await runClaude(job, label, blocks);
           clearCooling(label);
           return { ...out, label };
         } catch (e2) {
@@ -349,19 +660,47 @@ async function runWithAccounts(job, choice) {
 }
 
 async function drainOnce() {
-  const { job, account } = await post('/api/internal/ai-engine/claim', { accounts: listAccounts(), host: hostname() });
+  const kinds = detectKinds();
+  const { job, account } = await post('/api/internal/ai-engine/claim', { accounts: listAccounts(), host: hostname(), kinds });
   if (Array.isArray(account?.central)) {
     centralLabels = account.central.filter((l) => LABEL_RE.test(l));
     for (const l of keyCache.keys()) if (!centralLabels.includes(l)) keyCache.delete(l); // key removed in the Tower
   }
   if (!job) return { worked: false };
 
+  const kind = typeof job.runner_kind === 'string' ? job.runner_kind : CLAUDE_KIND;
+  const isScript = kind !== CLAUDE_KIND;
   // Log ids only - never the payload or the answer.
-  log(`claimed ${job.job_id} ${job.job_type} attempt=${job.attempts} model=${job.model} effort=${job.effort || 'default'} account=${account?.use || 'default'}`);
+  log(`claimed ${job.job_id} ${job.job_type} attempt=${job.attempts} kind=${kind} model=${job.model} effort=${job.effort || 'default'} account=${isScript ? 'n/a' : account?.use || 'default'}`);
   const started = Date.now();
+  // Per-job temp folder for media and a script's input file; deleted in the
+  // finally below, whatever happens.
+  let jobDir = null;
   try {
-    const { answer, usage, label } = await runWithAccounts(job, account);
+    if (isScript) {
+      jobDir = mkdtempSync(join(tmpdir(), 'jicate-ai-job-'));
+      const files = await downloadMedia(Array.isArray(job.media) ? job.media : [], jobDir);
+      const { answer, usage } = await runScript({ ...job, runner_kind: kind }, files, jobDir);
+      const done = await post('/api/internal/ai-engine/complete', {
+        job_id: job.job_id, answer, usage: { ...usage, duration_ms: Date.now() - started },
+      });
+      log(`DONE ${job.job_id} status=${done?.status} in ${Date.now() - started}ms type=${job.job_type} kind=${kind} engine=${usage.model_id}`);
+      return { worked: true };
+    }
+    let blocks = [];
+    if (Array.isArray(job.media) && job.media.length) {
+      jobDir = mkdtempSync(join(tmpdir(), 'jicate-ai-job-'));
+      const files = await downloadMedia(job.media, jobDir);
+      const notPictures = files.filter((f) => f.kind !== 'image');
+      if (notPictures.length) {
+        throw new RunError(`media[${notPictures[0].index}] is ${notPictures[0].kind}; a Claude task can only be shown pictures`);
+      }
+      blocks = imageBlocks(files);
+      log(`media ${job.job_id}: ${files.length} item(s), ${files.reduce((n, f) => n + f.bytes, 0)} bytes`);
+    }
+    const { answer, usage, label, toolsUsed } = await runWithAccounts(job, account, blocks);
     if (!answer) throw new RunError('claude returned empty output', { retry: true });
+    if (toolsUsed?.length) log(`tools ${job.job_id}: ${toolsUsed.join(',')}`);
     const done = await post('/api/internal/ai-engine/complete', {
       job_id: job.job_id, answer,
       usage: { ...usage, account: label, duration_ms: Date.now() - started },
@@ -380,13 +719,69 @@ async function drainOnce() {
       usage: { ...(e?.usage || {}), ...(e?.account ? { account: e.account } : {}), duration_ms: Date.now() - started },
     }).catch((e2) => logErr(`release failed: ${String(e2?.message || e2).slice(0, 200)}`));
     return { worked: true, rateLimited: Boolean(e?.rateLimited) };
+  } finally {
+    if (jobDir) {
+      try { rmSync(jobDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch (e) { logErr(`could not delete ${jobDir}: ${String(e?.message || e).slice(0, 120)}`); }
+    }
   }
 }
 
+// A 16x16 solid red PNG, for SELFTEST=image (unknown U1).
+const SELFTEST_PNG = 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR4nGO4IyJCEmIY1TCqYfhqAAACcQQQFwFJQgAAAABJRU5ErkJggg==';
+
+/**
+ * Run a SELFTEST the way a real job runs: through runWithAccounts with an
+ * account KEY, never the box's own "default" sign-in (Box 2's saved default
+ * login had expired, 29 Nov 2026, so a default-login pass proved nothing about
+ * real jobs). The account is SELFTEST_ACCOUNT=<label>, else every account key
+ * saved on this box (accounts\<label>.token), in order. SELFTEST_ACCOUNT=default
+ * still tests the box sign-in on purpose. A key the Control Tower keeps is
+ * released only to a worker that is running a job (account-key route, a
+ * security rule left as it is), so a SELFTEST cannot fetch one: prove a
+ * Tower-held key with one real job instead.
+ */
+async function selftestRun(job, blocks = []) {
+  const asked = process.env.SELFTEST_ACCOUNT;
+  if (asked && !LABEL_RE.test(asked)) throw new Error('SELFTEST_ACCOUNT is not a valid account label');
+  const saved = listAccounts();
+  if (!asked && saved.length === 0) {
+    throw new Error(`SELFTEST needs an account key: none saved in ${ACCOUNTS_DIR} (save-claude-account.mjs), and SELFTEST_ACCOUNT is not set`);
+  }
+  if (asked && asked !== 'default') centralLabels = [asked]; // lets keyFor try the Tower (refused unless a job runs)
+  const choice = { use: asked || saved[0], fallback: !asked };
+  const out = await runWithAccounts(job, choice, blocks, { noDefault: true });
+  log(`SELFTEST account=${out.label}`);
+  return out;
+}
+
 async function selftest() {
-  // Proves claude.exe path, the Max sign-in and the locked-down flags on this box.
+  if (process.env.SELFTEST === 'websearch') {
+    // Proves WebSearch in -p on this box's Max seat, with every other tool off (unknown U2).
+    const started = Date.now();
+    const { answer, usage, toolsUsed } = await selftestRun({
+      model: 'sonnet', timeout_ms: 180_000, tools: ['WebSearch'],
+      prompt: 'Use the web search tool (you must search, do not answer from memory) to find the official website of Anthropic. Reply with only its domain name.',
+    });
+    log(`SELFTEST websearch answer=${JSON.stringify(answer)} tools_used=${toolsUsed.join(',') || 'none'} model=${usage.model_id} in ${Date.now() - started}ms`);
+    // Passes only if the search tool really ran, not if the model answered from memory.
+    if (!toolsUsed.includes('WebSearch') || !answer.toLowerCase().includes('anthropic.com')) process.exit(2);
+    return;
+  }
+  if (process.env.SELFTEST === 'image') {
+    // Proves headless image input with every tool off (unknown U1).
+    const started = Date.now();
+    const blocks = [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: SELFTEST_PNG } }];
+    const { answer, usage } = await selftestRun({
+      model: 'sonnet', timeout_ms: 120_000,
+      prompt: 'What single colour fills the attached picture? Reply with one lower-case word.',
+    }, blocks);
+    log(`SELFTEST image answer=${JSON.stringify(answer)} model=${usage.model_id} in ${Date.now() - started}ms`);
+    if (!answer.toLowerCase().includes('red')) process.exit(2);
+    return;
+  }
+  // Proves claude.exe path, an account key and the locked-down flags on this box.
   const started = Date.now();
-  const { answer, usage } = await runClaude({
+  const { answer, usage } = await selftestRun({
     model: 'sonnet', timeout_ms: 120_000, prompt: 'Reply with exactly: pong',
   });
   log(`SELFTEST answer=${JSON.stringify(answer)} model=${usage.model_id} in ${Date.now() - started}ms`);
@@ -395,7 +790,7 @@ async function selftest() {
 
 async function main() {
   if (SELFTEST) return selftest();
-  log(`start runner=${RUNNER} url=${BASE} idle=${IDLE_MS}ms oneshot=${ONESHOT} bin=${CLAUDE_BIN}`);
+  log(`start runner=${RUNNER} url=${BASE} idle=${IDLE_MS}ms oneshot=${ONESHOT} bin=${CLAUDE_BIN} kinds=${detectKinds().join(',')}`);
   let netFails = 0;
   let limitHits = 0;
   let lastAlive = Date.now();
@@ -440,7 +835,9 @@ async function main() {
   }
 }
 
-main().catch((e) => {
-  logErr(`fatal: ${String(e?.message || e)}`);
-  process.exit(1);
-});
+if (!NO_MAIN) {
+  main().catch((e) => {
+    logErr(`fatal: ${String(e?.message || e)}`);
+    process.exit(1);
+  });
+}

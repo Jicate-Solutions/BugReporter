@@ -67,15 +67,26 @@ describe('sealing', () => {
 });
 
 describe('allow-list', () => {
-  it('starts with exactly the Box 2 build worker token', () => {
+  it('holds exactly the Box 2 build worker token and the Box 2 Sarvam key', () => {
     expect(keys.BOX_KEY_TARGETS).toEqual([
       expect.objectContaining({
         id: TARGET,
         host: 'DESKTOP-1LB1FCS',
         file: 'C:\\jicate-ai\\build-worker\\build-worker.env',
         name: 'BUILD_GITHUB_TOKEN'
+      }),
+      expect.objectContaining({
+        id: 'stt-sarvam-api-key',
+        host: 'DESKTOP-1LB1FCS',
+        file: 'C:\\jicate-ai\\stt\\stt.env',
+        name: 'SARVAM_API_KEY',
+        description: 'Sarvam speech-to-text key Box 2 uses to turn Tamil and Tanglish reel voiceovers into text.'
       })
     ]);
+    expect(keys.resolveBoxKeyTarget('desktop-1lb1fcs', 'stt-sarvam-api-key')?.name).toBe('SARVAM_API_KEY');
+    expect(keys.resolveBoxKeyTarget('Biometric', 'stt-sarvam-api-key')).toBeNull();
+    // ai_box_keys.target_id CHECK (20261026_box_keys.sql)
+    for (const t of keys.BOX_KEY_TARGETS) expect(t.id).toMatch(/^[a-z0-9][a-z0-9-]{0,62}$/);
   });
 
   it('finds a target by id only, on its own host only (any letter case)', () => {
