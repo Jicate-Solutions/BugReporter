@@ -19,7 +19,8 @@ import {
   Cpu,
   ListChecks,
   Repeat,
-  Mail
+  Mail,
+  IndianRupee
 } from 'lucide-react';
 
 import { cn } from '@/lib/utils';
@@ -45,9 +46,11 @@ import { useIsSuperAdmin } from '@/hooks/super-admins/use-super-admin-status';
 interface AppSidebarProps extends React.ComponentProps<typeof Sidebar> {
   orgSlug: string;
   orgName: string;
+  /** Client value link: the server passes true only for the Director. */
+  showClientValue?: boolean;
 }
 
-export function AppSidebar({ orgSlug, orgName, ...props }: AppSidebarProps) {
+export function AppSidebar({ orgSlug, orgName, showClientValue = false, ...props }: AppSidebarProps) {
   const pathname = usePathname();
   const router = useRouter();
   const { organization, userRole } = useOrganizationContext();
@@ -119,7 +122,10 @@ export function AppSidebar({ orgSlug, orgName, ...props }: AppSidebarProps) {
       url: `/org/${orgSlug}/mailbox`,
       icon: Mail,
       badge: null
-    }
+    },
+    ...(showClientValue
+      ? [{ title: 'Client value', url: `/org/${orgSlug}/value`, icon: IndianRupee, badge: null }]
+      : [])
   ];
 
   const teamNavItems = [
