@@ -32,6 +32,9 @@ const WORKER_ALIVE_MS = 120_000;
 /** The page keeps refreshing itself this long after a key was saved, while its check has no result yet. */
 export const KEY_SETTLE_MS = 20 * 60_000;
 
+/** Stands in for the computer name of a worker that gave none. */
+export const UNKNOWN_HOST = 'unknown box';
+
 /** What the Director calls each Windows computer. Any other computer shows under its own name. */
 const BOX_NAMES: Record<string, string> = {
   biometric: 'Box 1',
@@ -98,6 +101,8 @@ export type BoxLine = {
   aliveWorkersOn: Record<string, string[]>;
   /** Alive workers whose account now is not known here ("auto" decides at each job). */
   aliveWorkersUnknown: string[];
+  /** When the box helper was last heard from; null = never. */
+  seenAt: string | null;
   sentence: string;
 };
 
@@ -135,7 +140,7 @@ export function boxLines(boxRows: BoxRow[], runners: CardRunner[], now: number, 
   const byHost = new Map<string, { host: string; row?: BoxRow; runners: CardRunner[] }>();
   for (const row of boxRows) byHost.set(row.host.toLowerCase(), { host: row.host, row, runners: [] });
   for (const r of runners) {
-    const host = r.host ?? 'unknown box';
+    const host = r.host ?? UNKNOWN_HOST;
     const entry = byHost.get(host.toLowerCase()) ?? { host, runners: [] };
     entry.runners.push(r);
     byHost.set(host.toLowerCase(), entry);
@@ -203,6 +208,7 @@ export function boxLines(boxRows: BoxRow[], runners: CardRunner[], now: number, 
         on,
         aliveWorkersOn,
         aliveWorkersUnknown,
+        seenAt: row?.agent_seen_at ?? null,
         sentence
       };
     })

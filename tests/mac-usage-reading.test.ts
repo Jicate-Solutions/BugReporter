@@ -3,7 +3,7 @@ import { NextRequest } from 'next/server';
 import { createHash } from 'crypto';
 import { labelsToProbe, PROBE_AFTER_MS } from '@/lib/ai-engine/accounts';
 import { checkEngineRunnerAuth } from '@/lib/ai-engine/runner-auth';
-import { macReadingRow, macReadingSchema, MAC_READING_MAX_AGE_MS } from '@/lib/ai-engine/mac-usage';
+import { macReadingRow, macReadingSchema, MAC_READING_MAX_AGE_MS, MAC_SIGNIN_TIMEOUT_MS } from '@/lib/ai-engine/mac-usage';
 
 /**
  * /api/internal/ai-engine/usage-reading: the Mac hands in a free usage reading.
@@ -37,8 +37,19 @@ const db = vi.hoisted(() => ({
   /** Only writes of this column misbehave (null = every subscription column does). */
   subscriptionColumn: null as null | string,
   /** How the sign-in table (ai_mac_signin) misbehaves: null = it works. */
-  signin: null as null | 'missing' | 'down' | 'throws'
+  signin: null as null | 'missing' | 'down' | 'throws' | 'hangs',
+  /** The abort signal the last sign-in write was given. */
+  signal: null as null | AbortSignal
 }));
+
+/** What the database does with an upsert: the conflict column decides which row is replaced, or left alone. */
+function upsertSignIn(row: Row, options: Row = {}) {
+  const rows = (db.tables.ai_mac_signin ??= []);
+  const column = String(options.onConflict ?? 'runner');
+  const hit = rows.find((r) => r[column] === row[column]);
+  if (!hit) rows.push({ ...row });
+  else if (!options.ignoreDuplicates) Object.assign(hit, row);
+}
 
 vi.mock('@/lib/supabase/admin', () => ({
   createAdminClient: () => ({
@@ -71,13 +82,18 @@ vi.mock('@/lib/supabase/admin', () => ({
         // Only .not(column, 'is', value) is used: "is not that value", which an empty field also passes.
         not: (c: string, _op: string, v: unknown) => (filters.push((r) => (r[c] ?? null) !== v), b),
         update: (row: Row) => ((patch = row), b),
-        upsert: async (row: Row) => {
-          if (table === 'ai_mac_signin' && db.signin) {
-            if (db.signin === 'throws') throw new Error('connection lost');
-            return { error: { code: db.signin === 'missing' ? 'PGRST205' : '57014', message: db.signin } };
-          }
-          db.writes.push({ table, op: 'upsert', row });
-          return { error: null };
+        upsert: (row: Row, options?: Row) => {
+          const write = async () => {
+            if (table === 'ai_mac_signin' && db.signin) {
+              if (db.signin === 'throws') throw new Error('connection lost');
+              if (db.signin === 'hangs') return new Promise(() => {});
+              return { error: { code: db.signin === 'missing' ? 'PGRST205' : '57014', message: db.signin } };
+            }
+            db.writes.push({ table, op: 'upsert', row });
+            if (table === 'ai_mac_signin') upsertSignIn(row, options);
+            return { error: null };
+          };
+          return { abortSignal: (signal: AbortSignal) => ((db.signal = signal), write()) };
         },
         insert: async (row: Row) => {
           const error = historyError();
@@ -806,6 +822,47 @@ describe('which account the Mac is signed in to (1 Dec 2026)', () => {
       expect((await POST(req(reading({ label: 'director', subscription: SUB })))).status, how).toBe(404);
     }
     expect(account('ainursing').plan_name).toBe('Max 20x');
+  });
+
+  it('keeps one row per feed: a later push replaces it, and another feed on the same account keeps its own', async () => {
+    db.tables.ai_mac_signin = [
+      { runner: 'macusage-two', label: 'aimech', seen_at: '2026-12-01T00:00:00.000Z' },
+      { runner: 'macusage-mac', label: 'ainursing', seen_at: '2026-12-01T00:00:00.000Z' }
+    ];
+    await POST(req({ label: 'aimech', source: 'mac', subscription: SUB }));
+    expect(db.tables.ai_mac_signin).toEqual([
+      { runner: 'macusage-two', label: 'aimech', seen_at: '2026-12-01T00:00:00.000Z' },
+      { runner: 'macusage-mac', label: 'aimech', seen_at: expect.not.stringContaining('T00:00:00.000Z') }
+    ]);
+  });
+
+  it('a table that never answers holds the push up for 2 seconds at most, and the request is dropped', async () => {
+    vi.useFakeTimers();
+    try {
+      db.signin = 'hangs';
+      let status = 0;
+      const push = POST(req(reading({ subscription: SUB }))).then((r) => (status = r.status));
+      await vi.advanceTimersByTimeAsync(MAC_SIGNIN_TIMEOUT_MS - 1);
+      expect(status).toBe(0);
+      expect(db.signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await push;
+      expect(status).toBe(200);
+      expect(db.signal?.aborted).toBe(true);
+      expect(MAC_SIGNIN_TIMEOUT_MS).toBeLessThanOrEqual(2_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a write that answers in time leaves no timer behind', async () => {
+    vi.useFakeTimers();
+    try {
+      await POST(req(reading({ subscription: SUB })));
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('only the Mac token can say it', async () => {

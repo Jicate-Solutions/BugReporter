@@ -66,20 +66,25 @@ export interface AccountRow {
   priority: number | null;
 }
 
-/** Latest allowance reading per Claude account label. Platform admins only. */
-export async function readAccounts(admin: SupabaseClient): Promise<AccountRow[]> {
-  const { data } = await admin
+/**
+ * Latest allowance reading per Claude account label, and whether the read
+ * failed (an empty list alone cannot tell "none" from "could not read").
+ * Platform admins only.
+ */
+export async function readAccounts(admin: SupabaseClient): Promise<{ rows: AccountRow[]; failed: boolean }> {
+  const { data, error } = await admin
     .from('ai_accounts')
     .select(
       'label, five_hour_util, seven_day_util, five_hour_resets_at, seven_day_resets_at, overage_enabled, reported_by, updated_at, priority'
     )
     .order('priority', { ascending: true, nullsFirst: false })
     .order('label');
-  return ((data ?? []) as AccountRow[]).map((r) => ({
+  const rows = ((data ?? []) as AccountRow[]).map((r) => ({
     ...r,
     five_hour_util: r.five_hour_util == null ? null : Number(r.five_hour_util),
     seven_day_util: r.seven_day_util == null ? null : Number(r.seven_day_util)
   }));
+  return { rows, failed: Boolean(error) };
 }
 
 export interface JobRow {

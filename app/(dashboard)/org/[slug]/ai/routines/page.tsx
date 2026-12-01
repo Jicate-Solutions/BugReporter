@@ -47,7 +47,7 @@ import { RemoveKeyButton } from './_components/remove-key-button';
 import { CardRefresher } from './_components/card-refresher';
 import { AccountUsersLines } from './_components/account-users-lines';
 import { AccountSubscriptionEditor } from './_components/account-subscription-editor';
-import { pickAuto, readAccountChecks, windowState, type CheckResult } from '@/lib/ai-engine/accounts';
+import { pickAutoFrom, readAccountChecks, windowState, type CheckResult } from '@/lib/ai-engine/accounts';
 import {
   accountViews,
   boxLines,
@@ -73,18 +73,13 @@ import { istToday } from '@/lib/ai-engine/india-time';
 import {
   COVERAGE_NOTE,
   keyTakersText,
-  latestMacReading,
-  macLine,
-  macState,
-  readKeyTakers,
-  readMacSignIn,
-  readUsedFor,
+  macLines,
+  macView,
+  readAccountUsers,
   UNSEEN_NOTE,
   usedForText,
   usersNow,
-  type KeyTakers,
-  type MacRead,
-  type UsedFor
+  type AccountUsersRead
 } from '@/lib/ai-engine/account-users';
 
 export const dynamic = 'force-dynamic';
@@ -190,7 +185,7 @@ export default async function AiRoutinesPage({
     data: { user }
   } = await session.auth.getUser();
   const admin = createAdminClient();
-  const [runnersRes, accounts, live, recent, scheduledRes, canEdit, secretsRes, fetchesRes, boxesRes] = await Promise.all([
+  const [runnersRes, accountsRes, live, recent, scheduledRes, canEdit, secretsRes, fetchesRes, boxesRes] = await Promise.all([
     readRunnersResult(admin),
     readAccounts(admin),
     readLiveQueue(admin, org.id),
@@ -210,6 +205,7 @@ export default async function AiRoutinesPage({
     admin.from('ai_boxes').select('host, account, chosen_label, applied_label, applied_at, agent_seen_at')
   ]);
   const runners = runnersRes.rows;
+  const accounts = accountsRes.rows;
   const boxRows = (boxesRes.data ?? []) as BoxRow[];
   const keyFetches = (fetchesRes.data ?? []) as {
     id: number;
@@ -235,7 +231,12 @@ export default async function AiRoutinesPage({
   // said, which box and worker is on which account, and one line per box.
   const checks = canEdit ? await readAccountChecks(admin, keys, now) : new Map<string, CheckResult>();
   // A worker set to "auto" on a box with no choice of its own: ask the chooser what that gives now (a read only).
-  const autoPick = canEdit && needsAutoPick(boxRows, runners) ? await pickAuto(admin, [OWN, ...keyLabels]) : undefined;
+  // Not known when the keys or the accounts could not be read: a pick made from nothing would be a false answer.
+  const pickFailed = Boolean(secretsRes.error) || accountsRes.failed;
+  const autoPick =
+    canEdit && !pickFailed && needsAutoPick(boxRows, runners)
+      ? pickAutoFrom(accounts, [OWN, ...keyLabels], checks, now)
+      : undefined;
   // When the boxes could not be read, the workers alone would give wrong lines: none are shown, and the card says why.
   const boxesFailed = Boolean(boxesRes.error);
   const boxes = boxesFailed ? [] : boxLines(boxRows, runners, now, autoPick);
@@ -257,18 +258,17 @@ export default async function AiRoutinesPage({
         readSubscriptions(admin)
       ])
     : [new Map<string, WeekReading[]>(), null];
-  // Who is using each account (platform admins only). These reads never throw; one that fails says so on the card.
+  // Who is using each account (platform admins only). Three reads, kept for a minute; one that fails says so on the card.
   const viewLabels = views.map((v) => v.label);
-  const [macRead, keyTakers, usedFor] = canEdit
-    ? await Promise.all([
-        readMacSignIn(admin),
-        readKeyTakers(admin, viewLabels, now),
-        readUsedFor(admin, viewLabels, now)
-      ])
-    : [{ kind: 'missing' } as MacRead, new Map<string, KeyTakers>(), new Map<string, UsedFor>()];
-  const mac = macState(macRead, latestMacReading(accounts), now);
-  const macNote = macLine(mac);
-  const boxSeenAt = new Map(boxRows.map((b) => [b.host, b.agent_seen_at]));
+  const users: AccountUsersRead | null = canEdit ? await readAccountUsers(admin, viewLabels, accounts, now) : null;
+  // Without the accounts it cannot be said whether the Mac's one is on the list.
+  const mac = macView(
+    users && !accountsRes.failed ? users.mac : { kind: 'failed' },
+    users?.accounts ?? [],
+    viewLabels,
+    now
+  );
+  const useFailed = { boxes: boxesFailed, workers: runnersRes.failed, pick: pickFailed };
   const today = istToday(now);
   const due = renewalsDue(
     views.flatMap((v) => {
@@ -339,16 +339,20 @@ export default async function AiRoutinesPage({
             </p>
             <div className="text-muted-foreground space-y-1 text-xs">
               <p>{UNSEEN_NOTE}</p>
-              {macNote && <p>{macNote}</p>}
+              {macLines(mac).map((line) => (
+                <p key={line}>{line}</p>
+              ))}
               <p>{COVERAGE_NOTE}</p>
             </div>
             {views.length === 0 && (
-              <p className="text-muted-foreground text-sm">No accounts yet. Add one below.</p>
+              <p className="text-muted-foreground text-sm">
+                {accountsRes.failed ? 'Could not read the accounts just now. Open this page again in a minute.' : 'No accounts yet. Add one below.'}
+              </p>
             )}
             {views.map((v) => {
               const a = readingOf.get(v.label) as AccountRow;
               const sub = subscriptions?.get(v.label);
-              const use = usersNow(v.label, boxes, mac, now, { boxes: boxesFailed, workers: runnersRes.failed }, boxSeenAt);
+              const use = usersNow(v.label, boxes, mac, now, useFailed);
               // The Mac alone on an account is "in use" too.
               const badges =
                 use.count > 0 && !v.inUse ? [{ tone: 'green' as const, text: 'In use' }, ...v.badges] : v.badges;
@@ -377,8 +381,8 @@ export default async function AiRoutinesPage({
                   </div>
                   <AccountUsersLines
                     now={use}
-                    keyTakers={keyTakersText(keyTakers.get(v.label))}
-                    usedFor={usedForText(usedFor.get(v.label))}
+                    keyTakers={keyTakersText(users?.keyTakers.get(v.label))}
+                    usedFor={usedForText(users?.usedFor.get(v.label))}
                   />
                   <p
                     className={
