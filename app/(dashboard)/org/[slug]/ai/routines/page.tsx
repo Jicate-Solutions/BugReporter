@@ -29,7 +29,7 @@ import {
   ago,
   readLiveQueue,
   readRecentJobs,
-  readRunners,
+  readRunnersResult,
   runnerAlive,
   secondsBetween,
   type JobRow,
@@ -45,6 +45,7 @@ import { AccountPriorityEditor } from './_components/account-priority-editor';
 import { AddAccountForm } from './_components/add-account-form';
 import { RemoveKeyButton } from './_components/remove-key-button';
 import { CardRefresher } from './_components/card-refresher';
+import { AccountUsersLines } from './_components/account-users-lines';
 import { AccountSubscriptionEditor } from './_components/account-subscription-editor';
 import { pickAuto, readAccountChecks, windowState, type CheckResult } from '@/lib/ai-engine/accounts';
 import {
@@ -69,6 +70,22 @@ import {
   subscriptionLine
 } from '@/lib/ai-engine/account-billing';
 import { istToday } from '@/lib/ai-engine/india-time';
+import {
+  COVERAGE_NOTE,
+  keyTakersText,
+  latestMacReading,
+  macLine,
+  macState,
+  readKeyTakers,
+  readMacSignIn,
+  readUsedFor,
+  UNSEEN_NOTE,
+  usedForText,
+  usersNow,
+  type KeyTakers,
+  type MacRead,
+  type UsedFor
+} from '@/lib/ai-engine/account-users';
 
 export const dynamic = 'force-dynamic';
 
@@ -173,8 +190,8 @@ export default async function AiRoutinesPage({
     data: { user }
   } = await session.auth.getUser();
   const admin = createAdminClient();
-  const [runners, accounts, live, recent, scheduledRes, canEdit, secretsRes, fetchesRes, boxesRes] = await Promise.all([
-    readRunners(admin),
+  const [runnersRes, accounts, live, recent, scheduledRes, canEdit, secretsRes, fetchesRes, boxesRes] = await Promise.all([
+    readRunnersResult(admin),
     readAccounts(admin),
     readLiveQueue(admin, org.id),
     readRecentJobs(admin, org.id, 50),
@@ -192,6 +209,7 @@ export default async function AiRoutinesPage({
       .limit(15),
     admin.from('ai_boxes').select('host, account, chosen_label, applied_label, applied_at, agent_seen_at')
   ]);
+  const runners = runnersRes.rows;
   const boxRows = (boxesRes.data ?? []) as BoxRow[];
   const keyFetches = (fetchesRes.data ?? []) as {
     id: number;
@@ -218,7 +236,9 @@ export default async function AiRoutinesPage({
   const checks = canEdit ? await readAccountChecks(admin, keys, now) : new Map<string, CheckResult>();
   // A worker set to "auto" on a box with no choice of its own: ask the chooser what that gives now (a read only).
   const autoPick = canEdit && needsAutoPick(boxRows, runners) ? await pickAuto(admin, [OWN, ...keyLabels]) : undefined;
-  const boxes = boxLines(boxRows, runners, now, autoPick);
+  // When the boxes could not be read, the workers alone would give wrong lines: none are shown, and the card says why.
+  const boxesFailed = Boolean(boxesRes.error);
+  const boxes = boxesFailed ? [] : boxLines(boxRows, runners, now, autoPick);
   const views = accountViews(accounts, checks, boxes, now);
   const readingOf = new Map(accounts.map((a: AccountRow) => [a.label, a]));
   const ownSignin = readingOf.get(OWN);
@@ -237,6 +257,18 @@ export default async function AiRoutinesPage({
         readSubscriptions(admin)
       ])
     : [new Map<string, WeekReading[]>(), null];
+  // Who is using each account (platform admins only). These reads never throw; one that fails says so on the card.
+  const viewLabels = views.map((v) => v.label);
+  const [macRead, keyTakers, usedFor] = canEdit
+    ? await Promise.all([
+        readMacSignIn(admin),
+        readKeyTakers(admin, viewLabels, now),
+        readUsedFor(admin, viewLabels, now)
+      ])
+    : [{ kind: 'missing' } as MacRead, new Map<string, KeyTakers>(), new Map<string, UsedFor>()];
+  const mac = macState(macRead, latestMacReading(accounts), now);
+  const macNote = macLine(mac);
+  const boxSeenAt = new Map(boxRows.map((b) => [b.host, b.agent_seen_at]));
   const today = istToday(now);
   const due = renewalsDue(
     views.flatMap((v) => {
@@ -305,17 +337,26 @@ export default async function AiRoutinesPage({
               account with the lowest priority number that still has allowance, move to the next
               when it runs out, and come back when it renews. {OWN_SIGNIN_NOTE}
             </p>
+            <div className="text-muted-foreground space-y-1 text-xs">
+              <p>{UNSEEN_NOTE}</p>
+              {macNote && <p>{macNote}</p>}
+              <p>{COVERAGE_NOTE}</p>
+            </div>
             {views.length === 0 && (
               <p className="text-muted-foreground text-sm">No accounts yet. Add one below.</p>
             )}
             {views.map((v) => {
               const a = readingOf.get(v.label) as AccountRow;
               const sub = subscriptions?.get(v.label);
+              const use = usersNow(v.label, boxes, mac, now, { boxes: boxesFailed, workers: runnersRes.failed }, boxSeenAt);
+              // The Mac alone on an account is "in use" too.
+              const badges =
+                use.count > 0 && !v.inUse ? [{ tone: 'green' as const, text: 'In use' }, ...v.badges] : v.badges;
               return (
                 <div key={v.label} className="space-y-2">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-medium">{v.label}</span>
-                    {v.badges.map((b) => (
+                    {badges.map((b) => (
                       <Badge
                         key={b.text}
                         className={
@@ -334,7 +375,11 @@ export default async function AiRoutinesPage({
                       {storedKeys.has(a.label) && <RemoveKeyButton label={a.label} />}
                     </div>
                   </div>
-                  <p className={v.inUse ? 'text-xs font-medium' : 'text-muted-foreground text-xs'}>{v.usedBy}</p>
+                  <AccountUsersLines
+                    now={use}
+                    keyTakers={keyTakersText(keyTakers.get(v.label))}
+                    usedFor={usedForText(usedFor.get(v.label))}
+                  />
                   <p
                     className={
                       v.status.tone === 'bad'
@@ -428,6 +473,9 @@ export default async function AiRoutinesPage({
                 ))
               )}
             </div>
+            {boxesFailed && (
+              <p className="text-muted-foreground text-xs">Could not read the boxes just now. Open this page again in a minute.</p>
+            )}
             {boxes.map((b) => (
               <div key={b.host} className="space-y-1 border-t pt-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">

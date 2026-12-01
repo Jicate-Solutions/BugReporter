@@ -129,12 +129,17 @@ export async function readUsage(
   return ((old ?? []) as unknown as Omit<UsageRow, 'api_cost_usd'>[]).map((r) => ({ ...r, api_cost_usd: null }));
 }
 
-export async function readRunners(admin: SupabaseClient): Promise<RunnerRow[]> {
-  const { data } = await admin
+/** Every worker, and whether the read failed (an empty list alone cannot tell "none" from "could not read"). */
+export async function readRunnersResult(admin: SupabaseClient): Promise<{ rows: RunnerRow[]; failed: boolean }> {
+  const { data, error } = await admin
     .from('ai_runners')
     .select('name, last_seen_at, last_job_at, account, account_fallback, accounts_available, account_in_use, host')
     .order('name');
-  return (data ?? []) as RunnerRow[];
+  return { rows: (data ?? []) as RunnerRow[], failed: Boolean(error) };
+}
+
+export async function readRunners(admin: SupabaseClient): Promise<RunnerRow[]> {
+  return (await readRunnersResult(admin)).rows;
 }
 
 /** Recent jobs for one org, newest first. No payload, no result: ids and timings only. */

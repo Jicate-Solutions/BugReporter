@@ -96,6 +96,8 @@ export type BoxLine = {
   on: string | undefined;
   /** Names of the alive workers, by the account the Tower gives them now ('default' = own sign-in). */
   aliveWorkersOn: Record<string, string[]>;
+  /** Alive workers whose account now is not known here ("auto" decides at each job). */
+  aliveWorkersUnknown: string[];
   sentence: string;
 };
 
@@ -149,11 +151,12 @@ export function boxLines(boxRows: BoxRow[], runners: CardRunner[], now: number, 
       // Each worker's account now; undefined when "auto" decides at each job and the pick is not known here.
       const workerOn = rs.map((r) => target ?? (r.account == null ? OWN : r.account === 'auto' ? autoPick : r.account));
       const aliveWorkersOn: Record<string, string[]> = {};
+      const aliveWorkersUnknown: string[] = [];
       rs.forEach((r, i) => {
         const mine = workerOn[i];
-        if (mine !== undefined && now - new Date(r.last_seen_at).getTime() < WORKER_ALIVE_MS) {
-          aliveWorkersOn[mine] = [...(aliveWorkersOn[mine] ?? []), r.name];
-        }
+        if (now - new Date(r.last_seen_at).getTime() >= WORKER_ALIVE_MS) return;
+        if (mine === undefined) aliveWorkersUnknown.push(r.name);
+        else aliveWorkersOn[mine] = [...(aliveWorkersOn[mine] ?? []), r.name];
       });
       const own = new Set(rs.map((r) => r.account ?? OWN));
       const setting = row?.account ?? (own.size === 1 ? [...own][0] : null);
@@ -199,6 +202,7 @@ export function boxLines(boxRows: BoxRow[], runners: CardRunner[], now: number, 
         helper,
         on,
         aliveWorkersOn,
+        aliveWorkersUnknown,
         sentence
       };
     })
