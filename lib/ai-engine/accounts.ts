@@ -482,6 +482,29 @@ export async function pickAuto(admin: SupabaseClient, labels: string[]): Promise
   }
 }
 
+/**
+ * What "auto" gives right now, worked out from readings and checks the page
+ * has already read (pickAuto's own loop, no database). undefined when the
+ * check that would decide could not be read: then the pick is not known.
+ * pickAuto itself is left alone: a worker must always get an answer.
+ */
+export function pickAutoFrom(
+  readings: AccountReading[],
+  labels: string[],
+  checks: Map<string, CheckResult>,
+  now: number
+): string | undefined {
+  let pool = labels;
+  for (;;) {
+    const pick = chooseAccount(readings, pool, now);
+    if (pick === 'default' || pool.length <= 1) return pick;
+    const kind = checks.get(pick)?.kind;
+    if (kind === undefined || kind === 'unknown') return undefined;
+    if (!checkBlocksUse(kind)) return pick;
+    pool = pool.filter((l) => l !== pick);
+  }
+}
+
 /** Two computer names are the same box whatever their capital letters ("Biometric" and "biometric"). */
 export function sameHost(a: string | null | undefined, b: string | null | undefined): boolean {
   return a != null && b != null && a.toLowerCase() === b.toLowerCase();

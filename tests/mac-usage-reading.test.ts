@@ -3,7 +3,7 @@ import { NextRequest } from 'next/server';
 import { createHash } from 'crypto';
 import { labelsToProbe, PROBE_AFTER_MS } from '@/lib/ai-engine/accounts';
 import { checkEngineRunnerAuth } from '@/lib/ai-engine/runner-auth';
-import { macReadingRow, macReadingSchema, MAC_READING_MAX_AGE_MS } from '@/lib/ai-engine/mac-usage';
+import { macReadingRow, macReadingSchema, MAC_READING_MAX_AGE_MS, MAC_SIGNIN_TIMEOUT_MS } from '@/lib/ai-engine/mac-usage';
 
 /**
  * /api/internal/ai-engine/usage-reading: the Mac hands in a free usage reading.
@@ -35,8 +35,21 @@ const db = vi.hoisted(() => ({
   /** How a write of a subscription column misbehaves: null = it works. */
   subscription: null as null | 'missing' | 'down' | 'throws',
   /** Only writes of this column misbehave (null = every subscription column does). */
-  subscriptionColumn: null as null | string
+  subscriptionColumn: null as null | string,
+  /** How the sign-in table (ai_mac_signin) misbehaves: null = it works. */
+  signin: null as null | 'missing' | 'down' | 'throws' | 'hangs',
+  /** The abort signal the last sign-in write was given. */
+  signal: null as null | AbortSignal
 }));
+
+/** What the database does with an upsert: the conflict column decides which row is replaced, or left alone. */
+function upsertSignIn(row: Row, options: Row = {}) {
+  const rows = (db.tables.ai_mac_signin ??= []);
+  const column = String(options.onConflict ?? 'runner');
+  const hit = rows.find((r) => r[column] === row[column]);
+  if (!hit) rows.push({ ...row });
+  else if (!options.ignoreDuplicates) Object.assign(hit, row);
+}
 
 vi.mock('@/lib/supabase/admin', () => ({
   createAdminClient: () => ({
@@ -69,7 +82,19 @@ vi.mock('@/lib/supabase/admin', () => ({
         // Only .not(column, 'is', value) is used: "is not that value", which an empty field also passes.
         not: (c: string, _op: string, v: unknown) => (filters.push((r) => (r[c] ?? null) !== v), b),
         update: (row: Row) => ((patch = row), b),
-        upsert: async (row: Row) => (db.writes.push({ table, op: 'upsert', row }), { error: null }),
+        upsert: (row: Row, options?: Row) => {
+          const write = async () => {
+            if (table === 'ai_mac_signin' && db.signin) {
+              if (db.signin === 'throws') throw new Error('connection lost');
+              if (db.signin === 'hangs') return new Promise(() => {});
+              return { error: { code: db.signin === 'missing' ? 'PGRST205' : '57014', message: db.signin } };
+            }
+            db.writes.push({ table, op: 'upsert', row });
+            if (table === 'ai_mac_signin') upsertSignIn(row, options);
+            return { error: null };
+          };
+          return { abortSignal: (signal: AbortSignal) => ((db.signal = signal), write()) };
+        },
         insert: async (row: Row) => {
           const error = historyError();
           if (error) return { error };
@@ -126,6 +151,8 @@ const reading = (over: Row = {}) => ({
   source: 'mac',
   ...over
 });
+/** The writes to the accounts and their history, without the Mac's sign-in row (tested on its own at the end). */
+const accountWrites = () => db.writes.filter((w) => w.table !== 'ai_mac_signin');
 const account = (label: string) => db.tables.ai_accounts.find((r) => r.label === label)!;
 
 let FH_RESET = '';
@@ -136,6 +163,7 @@ beforeEach(() => {
   db.history = null;
   db.subscription = null;
   db.subscriptionColumn = null;
+  db.signin = null;
   db.tables = {
     ai_runner_tokens: [
       { runner: 'macusage-mac', token_sha256: sha(MAC), revoked_at: null },
@@ -461,7 +489,7 @@ describe('subscription details from the Mac (22 Nov 2026)', () => {
     ]);
     for (const c of ['billing_day', 'monthly_fee_inr', 'billing_note']) expect(a[c]).toBeUndefined();
     // The reading is settled first; the subscription fields come after it.
-    expect(db.writes.map((w) => Object.keys(w.row)[0])).toEqual([
+    expect(accountWrites().map((w) => Object.keys(w.row)[0])).toEqual([
       'seven_day_util',
       'label',
       'plan_name',
@@ -663,7 +691,7 @@ describe('subscription details from the Mac (22 Nov 2026)', () => {
 
   it('a label the Tower does not have gets nothing', async () => {
     expect((await POST(req(reading({ label: 'director', subscription: SUB })))).status).toBe(404);
-    expect(db.writes).toEqual([]);
+    expect(accountWrites()).toEqual([]);
   });
 });
 
@@ -682,7 +710,7 @@ describe('a subscription with no reading (23 Nov 2026)', () => {
     expect(a.subscription_started_on).toBe('2024-03-05');
     expect(a.extra_usage_on).toBe(false);
     for (const c of [...READING_COLUMNS, 'priority', 'overage_enabled']) expect(a[c], c).toEqual(before[c]);
-    expect(db.writes.map((w) => w.row)).toEqual([{ plan_name: 'Max 20x' }, { subscription_started_on: '2024-03-05' }, { extra_usage_on: false }]);
+    expect(accountWrites().map((w) => w.row)).toEqual([{ plan_name: 'Max 20x' }, { subscription_started_on: '2024-03-05' }, { extra_usage_on: false }]);
     expect(db.touched).not.toContain('ai_account_readings');
     expect(db.touched).not.toContain('ai_account_secrets');
     expect(db.tables.ai_account_readings ?? []).toEqual([]);
@@ -747,8 +775,98 @@ describe('a subscription with no reading (23 Nov 2026)', () => {
   it('auth and the unknown label are as before', async () => {
     for (const t of [WORKER, LANE]) expect((await POST(req(alone(), t))).status).toBe(403);
     expect((await POST(req(alone(), ''))).status).toBe(401);
-    expect((await POST(req(alone({ label: 'director' })))).status).toBe(404);
     expect(db.writes).toEqual([]);
+    expect((await POST(req(alone({ label: 'director' })))).status).toBe(404);
+    expect(accountWrites()).toEqual([]);
     expect(db.tables.ai_accounts.map((r) => r.label)).toEqual(['ainursing', 'aimech']);
+  });
+});
+
+describe('which account the Mac is signed in to (1 Dec 2026)', () => {
+  const SUB = { plan: 'Max 20x' };
+  const signIns = () => db.writes.filter((w) => w.table === 'ai_mac_signin').map((w) => w.row);
+
+  it('is remembered from the reading that carries the subscription: label, time, nothing else', async () => {
+    const before = Date.now();
+    await POST(req(reading({ subscription: SUB })));
+    expect(signIns()).toEqual([{ runner: 'macusage-mac', label: 'ainursing', seen_at: expect.any(String) }]);
+    // The moment the push came in, not the older moment the usage was read.
+    expect(Date.parse(String(signIns()[0].seen_at))).toBeGreaterThanOrEqual(before);
+  });
+
+  it('is remembered from a subscription with no reading, and when a newer reading was kept', async () => {
+    await POST(req({ label: 'ainursing', source: 'mac', subscription: SUB }));
+    account('ainursing').updated_at = new Date().toISOString();
+    expect(await (await POST(req(reading({ subscription: SUB })))).json()).toEqual({ status: 'kept_newer' });
+    expect(signIns().map((r) => r.label)).toEqual(['ainursing', 'ainursing']);
+  });
+
+  it('a reading of any other account, a bad subscription, or a refused reading says nothing', async () => {
+    await POST(req(reading()));
+    await POST(req(reading({ subscription: { plan: '' } })));
+    await POST(req(reading({ seven_day_util: 7, subscription: SUB })));
+    await POST(req(reading({ read_at: NOW_S() - 21 * 60, subscription: SUB })));
+    expect(signIns()).toEqual([]);
+  });
+
+  it('signed in to an account the Tower does not have: on none of these, and still a 404', async () => {
+    expect((await POST(req(reading({ label: 'director', subscription: SUB })))).status).toBe(404);
+    expect(signIns()).toEqual([{ runner: 'macusage-mac', label: null, seen_at: expect.any(String) }]);
+  });
+
+  it('no table yet, a failing one and a lost connection never change the answer', async () => {
+    for (const how of ['missing', 'down', 'throws'] as const) {
+      db.signin = how;
+      const res = await POST(req(reading({ subscription: SUB, read_at: NOW_S() - 30 })));
+      expect(res.status, how).toBe(200);
+      expect((await POST(req(reading({ label: 'director', subscription: SUB })))).status, how).toBe(404);
+    }
+    expect(account('ainursing').plan_name).toBe('Max 20x');
+  });
+
+  it('keeps one row per feed: a later push replaces it, and another feed on the same account keeps its own', async () => {
+    db.tables.ai_mac_signin = [
+      { runner: 'macusage-two', label: 'aimech', seen_at: '2026-12-01T00:00:00.000Z' },
+      { runner: 'macusage-mac', label: 'ainursing', seen_at: '2026-12-01T00:00:00.000Z' }
+    ];
+    await POST(req({ label: 'aimech', source: 'mac', subscription: SUB }));
+    expect(db.tables.ai_mac_signin).toEqual([
+      { runner: 'macusage-two', label: 'aimech', seen_at: '2026-12-01T00:00:00.000Z' },
+      { runner: 'macusage-mac', label: 'aimech', seen_at: expect.not.stringContaining('T00:00:00.000Z') }
+    ]);
+  });
+
+  it('a table that never answers holds the push up for 2 seconds at most, and the request is dropped', async () => {
+    vi.useFakeTimers();
+    try {
+      db.signin = 'hangs';
+      let status = 0;
+      const push = POST(req(reading({ subscription: SUB }))).then((r) => (status = r.status));
+      await vi.advanceTimersByTimeAsync(MAC_SIGNIN_TIMEOUT_MS - 1);
+      expect(status).toBe(0);
+      expect(db.signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await push;
+      expect(status).toBe(200);
+      expect(db.signal?.aborted).toBe(true);
+      expect(MAC_SIGNIN_TIMEOUT_MS).toBeLessThanOrEqual(2_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a write that answers in time leaves no timer behind', async () => {
+    vi.useFakeTimers();
+    try {
+      await POST(req(reading({ subscription: SUB })));
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('only the Mac token can say it', async () => {
+    for (const t of [WORKER, LANE, '']) await POST(req(reading({ subscription: SUB }), t));
+    expect(signIns()).toEqual([]);
   });
 });
