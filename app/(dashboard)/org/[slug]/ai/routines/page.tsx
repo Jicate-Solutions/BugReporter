@@ -47,7 +47,7 @@ import { RemoveKeyButton } from './_components/remove-key-button';
 import { CardRefresher } from './_components/card-refresher';
 import { AccountUsersLines } from './_components/account-users-lines';
 import { AccountSubscriptionEditor } from './_components/account-subscription-editor';
-import { pickAutoFrom, readAccountChecks, windowState, type CheckResult } from '@/lib/ai-engine/accounts';
+import { pickAutoFrom, readAccountChecks, readingStatus, windowState, type CheckResult } from '@/lib/ai-engine/accounts';
 import {
   accountViews,
   boxLines,
@@ -71,13 +71,16 @@ import {
 } from '@/lib/ai-engine/account-billing';
 import { istToday } from '@/lib/ai-engine/india-time';
 import {
-  COVERAGE_NOTE,
-  keyTakersText,
+  accountLines,
+  COVERAGE_NOTES,
+  COVERAGE_TITLE,
+  dayLines,
   macLines,
   macView,
   readAccountUsers,
   UNSEEN_NOTE,
-  usedForText,
+  troubleOf,
+  unknownNow,
   usersNow,
   type AccountUsersRead
 } from '@/lib/ai-engine/account-users';
@@ -258,7 +261,7 @@ export default async function AiRoutinesPage({
         readSubscriptions(admin)
       ])
     : [new Map<string, WeekReading[]>(), null];
-  // Who is using each account (platform admins only). Three reads, kept for a minute; one that fails says so on the card.
+  // Who is using each account (platform admins only). Four reads, kept for a minute; one that fails says so on the card.
   const viewLabels = views.map((v) => v.label);
   const users: AccountUsersRead | null = canEdit ? await readAccountUsers(admin, viewLabels, accounts, now) : null;
   // Without the accounts it cannot be said whether the Mac's one is on the list.
@@ -268,7 +271,14 @@ export default async function AiRoutinesPage({
     viewLabels,
     now
   );
-  const useFailed = { boxes: boxesFailed, workers: runnersRes.failed, pick: pickFailed };
+  const useFailed = { boxes: boxesFailed, workers: runnersRes.failed, keys: Boolean(secretsRes.error), pick: pickFailed };
+  // One account's answer says whether the whole read failed or was cut: it is one read for all of them.
+  const anyLabel = viewLabels[0];
+  const cardLines = [
+    ...macLines(mac),
+    ...unknownNow(boxes, now, useFailed),
+    ...(anyLabel ? dayLines(users?.keyTakers.get(anyLabel), users?.usedFor.get(anyLabel)) : [])
+  ];
   const today = istToday(now);
   const due = renewalsDue(
     views.flatMap((v) => {
@@ -339,10 +349,17 @@ export default async function AiRoutinesPage({
             </p>
             <div className="text-muted-foreground space-y-1 text-xs">
               <p>{UNSEEN_NOTE}</p>
-              {macLines(mac).map((line) => (
+              {cardLines.map((line) => (
                 <p key={line}>{line}</p>
               ))}
-              <p>{COVERAGE_NOTE}</p>
+              <details>
+                <summary className="cursor-pointer">{COVERAGE_TITLE}</summary>
+                <ul className="list-disc space-y-1 pt-1 pl-4">
+                  {COVERAGE_NOTES.map((note) => (
+                    <li key={note}>{note}</li>
+                  ))}
+                </ul>
+              </details>
             </div>
             {views.length === 0 && (
               <p className="text-muted-foreground text-sm">
@@ -352,7 +369,12 @@ export default async function AiRoutinesPage({
             {views.map((v) => {
               const a = readingOf.get(v.label) as AccountRow;
               const sub = subscriptions?.get(v.label);
-              const use = usersNow(v.label, boxes, mac, now, useFailed);
+              const trouble = troubleOf(
+                readingStatus(a, now).kind === 'full-until',
+                checks.get(v.label)?.kind,
+                useFailed.keys ? undefined : storedKeys.has(v.label)
+              );
+              const use = usersNow(v.label, boxes, mac, now, useFailed, trouble);
               // "In use" goes by the line under it: the Mac alone counts too, and what is not known now does not.
               const badges = [
                 ...(use.count > 0 ? [{ tone: 'green' as const, text: 'In use' }] : []),
@@ -382,9 +404,8 @@ export default async function AiRoutinesPage({
                     </div>
                   </div>
                   <AccountUsersLines
-                    now={use}
-                    keyTakers={keyTakersText(users?.keyTakers.get(v.label))}
-                    usedFor={usedForText(users?.usedFor.get(v.label))}
+                    inUse={use.count > 0}
+                    lines={accountLines(use, users?.keyTakers.get(v.label), users?.usedFor.get(v.label))}
                   />
                   <p
                     className={

@@ -3,7 +3,9 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { boxLines, type BoxRow, type CardRunner } from '@/lib/ai-engine/accounts-card';
 import { pickAutoFrom, type CheckResult } from '@/lib/ai-engine/accounts';
 import {
-  COVERAGE_NOTE,
+  accountLines,
+  COVERAGE_NOTES,
+  dayLines,
   forgetAccountUsers,
   KEEP_MS,
   keyTakersText,
@@ -15,6 +17,8 @@ import {
   readMacSignIn,
   readUsedFor,
   READ_TIMEOUT_MS,
+  troubleOf,
+  unknownNow,
   usedForText,
   usersNow,
   type MacRead,
@@ -33,7 +37,8 @@ const MIN = 60_000;
 const ago = (ms: number) => new Date(NOW - ms).toISOString();
 /** A Mac known to be on an account nobody asks about here. */
 const MAC: MacView = { kind: 'ok', feeds: [{ name: 'the Mac', kind: 'on', label: 'elsewhere', at: ago(MIN) }] };
-const NONE = 'No box, JICATE worker or Mac seen on it now.';
+const NONE = 'No box or JICATE worker is set to it.';
+const LOOSE = 'No box or JICATE worker is known to be set to it.';
 
 const box = (host: string, over: Partial<BoxRow> = {}): BoxRow => ({
   host,
@@ -56,46 +61,51 @@ const FOUR = ['jicate-1', 'jicate-2', 'jicate-3', 'jicate-4'].map((n) => worker(
 const nowOn = (label: string, boxes: BoxRow[], workers: CardRunner[], failed = {}, mac: MacView = MAC) =>
   usersNow(label, boxLines(boxes, workers, NOW), mac, NOW, failed);
 
-describe('usersNow (computers on an account now)', () => {
+const OF_KEY = { kind: 'ok' as const, hosts: [], nameless: null, cutAt: null, checks: 'out' as const };
+const top = (boxes: BoxRow[], workers: CardRunner[], failed = {}) => unknownNow(boxLines(boxes, workers, NOW), NOW, failed);
+
+describe('usersNow and unknownNow (one row, and what is said once for the card)', () => {
   it('counts the computers and says which box the workers are on', () => {
     expect(nowOn('aiece', [box('Biometric'), box(B2)], FOUR)).toEqual({
       count: 2,
-      text: '2 computers now: Box 1 (no JICATE workers), Box 2 (4 JICATE workers).'
+      text: '2 computers now: Box 1 (no JICATE workers), Box 2 (4 JICATE workers).',
+      nothing: false
     });
     // the workers' stale "account of the last job" counts for nothing
-    expect(nowOn('aimech', [box('Biometric'), box(B2)], FOUR)).toEqual({ count: 0, text: NONE });
+    expect(nowOn('aimech', [box('Biometric'), box(B2)], FOUR)).toEqual({ count: 0, text: NONE, nothing: true });
+    expect(top([box('Biometric'), box(B2)], FOUR)).toEqual([]);
   });
 
-  it('an account nothing is known about: none SEEN, and the note says what "now" does not cover', () => {
-    expect(nowOn('brand-new', [box(B2)], FOUR).text).toBe(NONE);
-    expect(COVERAGE_NOTE).toContain("does not cover MyJKKN's own helpers");
+  it('an account nothing is set to: says that only, and never that nobody uses it', () => {
+    expect(NONE).not.toMatch(/seen|use|now/);
+    expect(COVERAGE_NOTES.join(' ')).toContain('So an account nobody is set to can still be in use.');
   });
 
-  it('a silent box is not known, for the account it was last on and for every other one', () => {
+  it('a silent box is said once for the card, and on the row of the account it was last on', () => {
     const row = box('Biometric', { agent_seen_at: ago(40 * MIN) });
-    for (const label of ['aiece', 'aimech', 'aicivil']) {
-      expect(nowOn(label, [row], []), label).toEqual({ count: 0, text: 'Not known now: Box 1 (silent for 40 min, last on aiece).' });
-    }
+    const text = 'Not known now: Box 1 (silent for 40 min, last on aiece).';
+    expect(top([row], [])).toEqual([text]);
+    expect(nowOn('aiece', [row], [])).toMatchObject({ count: 0, text });
+    expect(nowOn('aimech', [row], []).text).toBe(NONE); // the Tower has it set to aiece
+    const free = box('Biometric', { account: null, chosen_label: null, agent_seen_at: ago(40 * MIN) });
+    expect(nowOn('aimech', [free], []).text).toBe(LOOSE);
+    expect(nowOn('aiece', [free], []).text).toBe(text); // no choice made, last on aiece
   });
 
-  it('a silent box that never said its account is not known', () => {
-    const row = box('Biometric', { applied_label: null, agent_seen_at: ago(40 * MIN) });
-    expect(nowOn('aiece', [row], []).text).toBe('Not known now: Box 1 (silent for 40 min).');
-  });
-
-  it('a box no helper ever reported from is not known', () => {
-    const row = box('Biometric', { applied_label: null, agent_seen_at: null });
-    expect(nowOn('aiece', [row], []).text).toBe('Not known now: Box 1 (its box helper has never reported).');
-  });
-
-  it('a box that has not said its account, or is on its own Windows sign-in, is not known', () => {
-    expect(nowOn('aiece', [box('Biometric', { applied_label: null })], []).text).toBe(
-      'Not known now: Box 1 (has not said which account it is on).'
-    );
+  it('a box that never said its account, or is on its own Windows sign-in, is said once', () => {
+    const never = { account: null, chosen_label: null, applied_label: null };
+    expect(top([box('Biometric', { ...never, agent_seen_at: ago(40 * MIN) })], [])).toEqual(['Not known now: Box 1 (silent for 40 min).']);
+    expect(top([box('Biometric', { ...never, agent_seen_at: null })], [])).toEqual(['Not known now: Box 1 (its box helper has never reported).']);
+    expect(top([box('Biometric', never)], [])).toEqual(['Not known now: Box 1 (has not said which account it is on).']);
+    expect(nowOn('aiece', [box('Biometric', never)], []).text).toBe(LOOSE);
+    // told to go to aiece: that one row says it too
+    expect(nowOn('aiece', [box('Biometric', { applied_label: null })], []).text).toBe('Not known now: Box 1 (has not said which account it is on).');
     const own = box('Biometric', { account: 'default', chosen_label: null, applied_label: 'default' });
-    expect(nowOn('aiece', [own], []).text).toBe(
-      'Not known now: Box 1 (on its own Windows sign-in, which can be any account).'
-    );
+    expect(top([own], [])).toEqual(['Not known now: Box 1 (on its own Windows sign-in, which can be any account).']);
+    expect(nowOn('aiece', [own], []).text).toBe(NONE);
+    expect(top([box(B2, { account: 'default', chosen_label: null, applied_label: 'default' })], FOUR)).toEqual([
+      'Not known now: Box 2 (on its own Windows sign-in, which can be any account).'
+    ]);
   });
 
   it('a silent box with a live worker on the account counts, by its worker', () => {
@@ -107,129 +117,170 @@ describe('usersNow (computers on an account now)', () => {
   it('one worker on a different account from its box is on its own line, and not on the box\'s', () => {
     const rows = [box(B2, { account: null, chosen_label: null })];
     const workers = [worker('jicate-1', B2, 'aiece'), worker('jicate-2', B2, 'aimech')];
-    expect(nowOn('aiece', rows, workers).text).toBe('1 computer now: Box 2 (1 JICATE worker).');
+    expect(nowOn('aiece', rows, workers).text).toBe('1 computer now: Box 2 (1 of its 2 JICATE workers).');
     expect(nowOn('aimech', rows, workers).text).toBe(
       '1 computer now: Box 2 (1 JICATE worker set to it: jicate-2; the box itself is on aiece).'
     );
   });
 
-  it('a box told to change account is not known for either one, and on no other', () => {
+  it('a box told to change account: on the rows of the two accounts only', () => {
     const rows = [box(B2, { account: 'aimech' })];
     const text = 'Not known now: Box 2 (on aiece at its last report, switching to aimech; its JICATE workers change at their next job).';
-    expect(nowOn('aiece', rows, FOUR)).toEqual({ count: 0, text });
-    expect(nowOn('aimech', rows, FOUR)).toEqual({ count: 0, text });
+    expect(nowOn('aiece', rows, FOUR)).toEqual({ count: 0, text, nothing: false });
+    expect(nowOn('aimech', rows, FOUR)).toEqual({ count: 0, text, nothing: false });
     expect(nowOn('aicivil', rows, FOUR).text).toBe(NONE);
+    expect(top(rows, FOUR)).toEqual([]);
     expect(nowOn('aiece', [box('Biometric', { account: 'auto', chosen_label: 'aimech' })], []).text).toBe(
       'Not known now: Box 1 (on aiece at its last report, switching to aimech).'
     );
   });
 
-  it('a silent box told to change account is not known either, also when its workers are already asking', () => {
+  it('a silent box told to change account is said once too, also when its workers are already asking', () => {
     const rows = [box(B2, { account: 'aimech', agent_seen_at: ago(40 * MIN) })];
-    for (const label of ['aiece', 'aimech']) {
-      expect(nowOn(label, rows, FOUR), label).toEqual({
-        count: 0,
-        text: 'Not known now: Box 2 (silent for 40 min, last on aiece, switching to aimech; its JICATE workers change at their next job).'
-      });
-    }
-    expect(nowOn('aicivil', rows, []).text).toBe('Not known now: Box 2 (silent for 40 min, last on aiece).');
+    const text = 'Not known now: Box 2 (silent for 40 min, last on aiece, switching to aimech; its JICATE workers change at their next job).';
+    for (const label of ['aiece', 'aimech']) expect(nowOn(label, rows, FOUR), label).toMatchObject({ count: 0, text });
+    expect(top(rows, FOUR)).toEqual([text]);
+    expect(nowOn('aicivil', rows, FOUR).text).toBe(NONE);
   });
 
-  it('a switch from or to the own Windows sign-in leaves every account not known', () => {
+  it('a switch from or to the own Windows sign-in can be any account: said once', () => {
     const to = [box('Biometric', { account: 'default', chosen_label: null })];
     const from = [box('Biometric', { applied_label: 'default' })];
-    for (const label of ['aiece', 'aicivil']) {
-      expect(nowOn(label, to, []).text).toBe('Not known now: Box 1 (on aiece at its last report, switching to the own Windows sign-in).');
-      expect(nowOn(label, from, []).text).toBe('Not known now: Box 1 (on the own Windows sign-in at its last report, switching to aiece).');
-    }
-    expect(nowOn('aicivil', [box(B2, { account: 'default', chosen_label: null })], FOUR).text).toBe(
-      'Not known now: Box 2 (on aiece at its last report, switching to the own Windows sign-in; its JICATE workers change at their next job).'
-    );
+    expect(top(to, [])).toEqual(['Not known now: Box 1 (on aiece at its last report, switching to the own Windows sign-in).']);
+    expect(top(from, [])).toEqual(['Not known now: Box 1 (on the own Windows sign-in at its last report, switching to aiece).']);
+    for (const rows of [to, from]) expect(nowOn('aiece', rows, []).text).toBe(top(rows, [])[0]);
+    expect(nowOn('aicivil', to, []).text).toBe(NONE);
+    expect(top([box(B2, { account: 'default', chosen_label: null })], FOUR)).toHaveLength(1);
+    expect(top([box(B2, { account: 'default', chosen_label: null })], FOUR)[0]).not.toContain('4 JICATE workers');
   });
 
-  it('a worker quiet for over 2 minutes may be in a job: not known, for every account, never "not running"', () => {
+  it('quiet workers may be in a job: said once for the card, never "not running", counted on no account', () => {
     const quiet = [4, 7].map((m, i) => worker(`jicate-${i + 1}`, B2, 'auto', m * MIN));
-    expect(nowOn('aiece', [box(B2)], quiet)).toEqual({
-      count: 1,
-      text: '1 computer now: Box 2 (2 JICATE workers not heard from for 4 min to 7 min, may be in a job).'
-    });
-    expect(nowOn('aimech', [box(B2)], quiet)).toEqual({
-      count: 0,
-      text: 'Not known now: 2 JICATE workers on Box 2 (not heard from for 4 min to 7 min, may be in a job).'
-    });
-    expect(nowOn('aimech', [box(B2)], [worker('jicate-1', B2, 'auto', 119_000)]).text).toBe(NONE);
-    expect(nowOn('aimech', [box(B2)], [worker('jicate-1', B2, 'auto', 120_000)]).text).toContain('not heard from for 2 min');
-    expect(nowOn('aimech', [], [worker('jicate-1', null, 'aimech', 5 * MIN)])).toEqual({
-      count: 0,
-      text: 'Not known now: 1 JICATE worker on a computer that gave no name (not heard from for 5 min, may be in a job).'
-    });
+    expect(top([box(B2)], quiet)).toEqual(['Not known now: 2 JICATE workers on Box 2 (not heard from for 4 min to 7 min, may be in a job).']);
+    expect(nowOn('aiece', [box(B2)], quiet).text).toBe('1 computer now: Box 2 (2 JICATE workers, not heard from just now).');
+    expect(nowOn('aimech', [box(B2)], quiet).text).toBe(NONE);
+    expect(top([box(B2)], [worker('jicate-1', B2, 'auto', 119_000)])).toEqual([]);
+    expect(top([box(B2)], [worker('jicate-1', B2, 'auto', 120_000)])[0]).toContain('not heard from for 2 min');
+    const some = [...FOUR.slice(0, 2), worker('jicate-3', B2, 'auto', 3 * MIN), worker('jicate-4', B2, 'auto', 3 * MIN)];
+    expect(nowOn('aiece', [box(B2)], some).text).toBe('1 computer now: Box 2 (2 of its 4 JICATE workers).');
   });
 
-  it('counts only the fresh workers, and says the rest are more', () => {
-    const some = [...FOUR.slice(0, 2), worker('jicate-3', B2, 'auto', 3 * MIN), worker('jicate-4', B2, 'auto', 3 * MIN)];
-    expect(nowOn('aiece', [box(B2)], some).text).toBe(
-      '1 computer now: Box 2 (2 JICATE workers; 2 more not heard from for 3 min, may be in a job).'
-    );
-    // a quiet worker's own setting counts for nothing
+  it('a quiet worker stays on a row only when its own setting is that account', () => {
     const rows = [box(B2, { account: null, chosen_label: null })];
     const mixed = [worker('jicate-1', B2, 'aimech'), worker('jicate-2', B2, 'aicivil', 3 * MIN)];
-    expect(nowOn('aicivil', rows, mixed)).toEqual({
-      count: 0,
-      text: 'Not known now: 1 JICATE worker on Box 2 (not heard from for 3 min, may be in a job).'
-    });
-    expect(nowOn('aiece', rows, mixed).text).toBe(
-      '1 computer now: Box 2 (JICATE workers set to aimech from their next job; 1 more not heard from for 3 min, may be in a job).'
+    expect(nowOn('aicivil', rows, mixed)).toMatchObject({ count: 0, text: 'Not known now: 1 JICATE worker on Box 2 set to it, not heard from just now.' });
+    expect(nowOn('aiece', rows, mixed).text).toBe('1 computer now: Box 2 (JICATE workers set to aimech from their next job).');
+    expect(nowOn('other', rows, mixed).text).toBe(NONE);
+    expect(nowOn('other', rows, [worker('jicate-1', B2, 'auto', 3 * MIN)]).text).toBe(LOOSE); // picks at each job
+    expect(nowOn('aicivil', [], [worker('jicate-2', null, 'aicivil', 3 * MIN)]).text).toBe(
+      'Not known now: 1 JICATE worker on a computer that gave no name set to it, not heard from just now.'
     );
   });
 
   it('a worker quiet for an hour or more is still not known, without the guess that it is in a job', () => {
     const two = [worker('jicate-1', B2, 'auto', 59 * MIN), worker('jicate-2', B2, 'auto', 60 * MIN)];
-    expect(nowOn('aimech', [box(B2)], two).text).toBe(
+    expect(top([box(B2)], two)).toEqual([
       'Not known now: 1 JICATE worker on Box 2 (not heard from for 59 min, may be in a job), 1 JICATE worker on Box 2 (not heard from for 1 h).'
-    );
+    ]);
   });
 
-  it('a box on the account whose workers are unknown, quiet, elsewhere or on the own sign-in says exactly that', () => {
+  it('workers that pick at each job, or are on the own sign-in, are said once', () => {
     const rows = [box(B2, { account: null, chosen_label: null })];
-    expect(nowOn('aiece', rows, [worker('jicate-1', B2, 'auto')]).text).toBe(
-      '1 computer now: Box 2 (account of its JICATE workers not known). Not known now: 1 JICATE worker on Box 2 (the account is picked at each job).'
-    );
-    expect(nowOn('aiece', rows, [worker('jicate-1', B2, 'aiece', 10 * MIN)]).text).toBe(
-      '1 computer now: Box 2 (1 JICATE worker not heard from for 10 min, may be in a job).'
-    );
-    expect(nowOn('aiece', rows, [worker('jicate-1', B2, 'aimech')]).text).toBe(
-      '1 computer now: Box 2 (JICATE workers set to aimech from their next job).'
-    );
-    expect(nowOn('aimech', rows, [worker('jicate-1', B2, null)]).text).toBe(
+    const auto = [worker('jicate-1', B2, 'auto')];
+    expect(top(rows, auto)).toEqual(['Not known now: 1 JICATE worker on Box 2 (the account is picked at each job).']);
+    expect(top(rows, auto, { pick: true })).toEqual(['Not known now: 1 JICATE worker on Box 2 (could not read what "auto" gives).']);
+    expect(nowOn('aiece', rows, auto).text).toBe('1 computer now: Box 2 (account of its JICATE workers not known).');
+    expect(nowOn('aimech', rows, auto).text).toBe(LOOSE);
+    expect(top(rows, [worker('jicate-1', B2, null)])).toEqual([
       'Not known now: 1 JICATE worker on Box 2 (on the own Windows sign-in, which can be any account).'
-    );
+    ]);
   });
 
   it('a worker whose computer is not known is named, never counted as a computer', () => {
-    expect(nowOn('aiece', [], [worker('jicate-9', null, 'aiece')])).toEqual({
+    expect(nowOn('aiece', [], [worker('jicate-9', null, 'aiece')])).toMatchObject({
       count: 0,
       text: 'Not known now: 1 JICATE worker on a computer that gave no name (jicate-9).'
     });
     expect(nowOn('aiece', [box(B2)], [worker('jicate-9', null, 'aiece')]).count).toBe(1);
-    expect(nowOn('aiece', [], [worker('jicate-9', null, 'auto')]).text).toContain('1 JICATE worker on a computer that gave no name');
-    expect(nowOn('aiece', [], [worker('jicate-9', null, null)]).text).toContain('own Windows sign-in');
+    expect(top([], [worker('jicate-9', null, 'auto')])[0]).toContain('1 JICATE worker on a computer that gave no name');
+    expect(top([], [worker('jicate-9', null, null)])[0]).toContain('own Windows sign-in');
+    expect(top([], [worker('jicate-9', null, 'aiece')])).toEqual([]);
   });
 
-  it('a worker whose pick could not be read says so', () => {
-    const rows = [box(B2, { account: null, chosen_label: null })];
-    expect(nowOn('aimech', rows, [worker('jicate-1', B2, 'auto')], { pick: true }).text).toBe(
-      'Not known now: 1 JICATE worker on Box 2 (could not read what "auto" gives).'
-    );
+  it('a failed read is said once, and no row says "none" for it', () => {
+    expect(top([], FOUR, { boxes: true })).toEqual(['Could not read the boxes just now.']);
+    expect(top([], [], { workers: true, keys: true })).toEqual(['Could not read the JICATE workers and the saved keys just now.']);
+    for (const failed of [{ boxes: true }, { workers: true }]) {
+      expect(nowOn('aimech', [box(B2)], [], failed).text).toBe('Boxes and JICATE workers: not known just now.');
+    }
+    expect(nowOn('aiece', [box(B2)], [], { workers: true }).text).toBe('1 computer now: Box 2.');
   });
 
-  it('a failed read is said, and never becomes "none"', () => {
-    expect(nowOn('aiece', [], FOUR, { boxes: true })).toEqual({ count: 0, text: 'Could not read the boxes just now.' });
-    expect(nowOn('aiece', [box(B2)], [], { workers: true }).text).toBe(
-      '1 computer now: Box 2. Could not read the JICATE workers just now.'
+  it('an account that cannot be used: what is set to it is named, not counted as using it', () => {
+    const why = troubleOf(true, 'working', true);
+    const on = boxLines([box('Biometric'), box(B2)], FOUR, NOW);
+    expect(usersNow('aiece', on, MAC, NOW, {}, why)).toEqual({
+      count: 0,
+      text: 'Set to it: Box 1 (no JICATE workers), Box 2 (4 JICATE workers); but it reads full, so they may be on another account.',
+      nothing: false
+    });
+    const mac: MacView = { kind: 'ok', feeds: [{ name: 'the Mac', kind: 'on', label: 'aiece', at: ago(MIN) }] };
+    expect(usersNow('aiece', on, mac, NOW, {}, why)).toMatchObject({ count: 1 });
+    expect(usersNow('aimech', on, MAC, NOW, {}, why).text).toBe(NONE);
+  });
+
+  it('knows why an account cannot be used, and does not guess', () => {
+    expect(troubleOf(false, 'key-rejected', true)).toBe('its key is refused');
+    expect(troubleOf(false, 'blocked', true)).toBe('it is blocked');
+    expect(troubleOf(false, undefined, false)).toBe('it has no key saved in the Control Tower');
+    expect(troubleOf(true, 'working', true)).toBe('it reads full');
+    expect(troubleOf(false, 'no-allowance', true)).toContain('no allowance');
+    for (const kind of ['working', 'too-slow', 'failed', 'unknown', undefined] as const) expect(troubleOf(false, kind, true)).toBeNull();
+    expect(troubleOf(false, undefined, undefined)).toBeNull(); // the keys could not be read
+  });
+});
+
+describe('accountLines (three answers, one line when there is nothing)', () => {
+  const none = { text: NONE, nothing: true };
+  const used = { kind: 'ok' as const, rows: [], cutAt: null };
+  const CUT = ago(60 * MIN);
+
+  it('one short line when nothing is set to it, nobody took its key and no job ran', () => {
+    expect(accountLines(none, OF_KEY, used)).toEqual([
+      'No box or JICATE worker is set to it. In 24 hours: no key taken, no JICATE job (key checks and test runs aside).'
+    ]);
+  });
+
+  it('three lines as soon as one of them has an answer', () => {
+    const took = { ...OF_KEY, hosts: [{ host: 'Biometric', at: ago(MIN) }] };
+    expect(accountLines(none, took, used)).toEqual([
+      NONE,
+      'Last 24 hours: 1 computer took its key: Box 1 (last Tue 1 Dec, 3:39 pm).',
+      'Used for, last 24 hours: no JICATE job (test runs not counted).'
+    ]);
+    expect(accountLines(none, { ...OF_KEY, nameless: ago(MIN) }, used)).toHaveLength(3);
+    expect(accountLines(none, OF_KEY, { ...used, rows: [{ app_slug: 'a', job_type: 'b' }] })).toHaveLength(3);
+    expect(accountLines({ text: 'x', nothing: false }, OF_KEY, used)).toHaveLength(3);
+  });
+
+  it('a cut or failed read never turns into "nothing in 24 hours"', () => {
+    expect(accountLines(none, { ...OF_KEY, cutAt: CUT }, { ...used, cutAt: CUT })[0]).toContain(
+      'no key taken since Tue 1 Dec, 2:40 pm, no JICATE job since Tue 1 Dec, 2:40 pm'
     );
-    expect(nowOn('aimech', [box(B2)], [], { workers: true }, { kind: 'failed' } as MacView).text).toBe(
-      'Could not read the JICATE workers and the Mac just now.'
-    );
+    expect(accountLines(none, { kind: 'failed' }, { kind: 'failed' })[0]).toContain('keys taken not known, jobs not known');
+    expect(accountLines(none, undefined, undefined)[0]).toContain('keys taken not known, jobs not known');
+    expect(accountLines(none, { ...OF_KEY, checks: 'in' }, used)[0]).toContain('(test runs aside)');
+  });
+
+  it('what is wrong with the 24-hour answers is a line of the card', () => {
+    expect(dayLines(OF_KEY, used)).toEqual([]);
+    expect(dayLines({ ...OF_KEY, cutAt: CUT, checks: 'in' }, { ...used, cutAt: CUT })).toEqual([
+      'Keys taken: could not count all 24 hours, only since Tue 1 Dec, 2:40 pm. An older use is not shown.',
+      'Automatic key checks could not be told apart just now, so they count as taking a key.',
+      'Used for: could not count all 24 hours, only since Tue 1 Dec, 2:40 pm.'
+    ]);
+    expect(dayLines({ kind: 'failed' }, { kind: 'failed' })).toEqual(dayLines(undefined, undefined));
+    expect(dayLines(undefined, undefined)).toHaveLength(2);
   });
 });
 
@@ -275,37 +326,38 @@ describe('the Mac', () => {
     const mac = view([row('aiece', 10 * MIN)], [['macusage-mac', 12 * MIN]]);
     expect(nowOn('aiece', [box(B2)], FOUR, {}, mac)).toEqual({
       count: 2,
-      text: '2 computers now: Box 2 (4 JICATE workers), the Mac (push of Tue 1 Dec, 3:30 pm).'
+      text: '2 computers now: Box 2 (4 JICATE workers), the Mac (push of Tue 1 Dec, 3:30 pm).',
+      nothing: false
     });
-    expect(on('aimech', mac)).toEqual({ count: 0, text: NONE });
-    expect(macLines(mac)).toEqual([]);
+    expect(on('aimech', mac).text).toBe(NONE); // no claim about the Mac on the other rows
+    expect(macLines(mac)).toEqual(['The Mac: on aiece at its push of Tue 1 Dec, 3:30 pm; tabs already open may still be on another.']);
   });
 
   it('a push older than 45 minutes is not known now', () => {
     expect(view([row('aiece', MAC_FRESH_MS)])).toMatchObject({ feeds: [{ kind: 'on' }] });
     const mac = view([row('aimech', MAC_FRESH_MS + 1000)]);
-    expect(on('aimech', mac)).toEqual({
+    expect(on('aimech', mac)).toMatchObject({
       count: 0,
-      text: 'Not known now: the Mac (last push Tue 1 Dec, 2:54 pm was on this account).'
+      text: 'Not known now: the Mac (on this account at its push of Tue 1 Dec, 2:54 pm).'
     });
-    expect(on('aiece', mac).text).toBe('No box or JICATE worker seen on it now. The Mac: not known.');
-    expect(macLines(mac)).toEqual(['The Mac: not known now. Its latest push that named its account was Tue 1 Dec, 2:54 pm.']);
+    expect(on('aiece', mac).text).toBe(NONE);
+    expect(macLines(mac)).toEqual(['The Mac: not known now. It was on aimech at its push of Tue 1 Dec, 2:54 pm.']);
   });
 
   it('a later push that named no account leaves the old account not known', () => {
     const mac = view([row('aiece', 30 * MIN)], [['macusage-mac', 5 * MIN]]);
-    expect(on('aiece', mac)).toEqual({
+    expect(on('aiece', mac)).toMatchObject({
       count: 0,
-      text: 'Not known now: the Mac (on this account Tue 1 Dec, 3:10 pm, a later push did not say).'
+      text: 'Not known now: the Mac (on this account at its push of Tue 1 Dec, 3:10 pm).'
     });
-    expect(macLines(mac)[0]).toContain('did not say which account');
+    expect(macLines(mac)).toEqual(['The Mac: not known now. It was on aiece at its push of Tue 1 Dec, 3:10 pm, and a later push did not say.']);
   });
 
   it('two feeds are two computers, and the readings of one say nothing about the other', () => {
     const mac = view([row('aimech', 2 * MIN, 'macusage-two'), row('aiece', 20 * MIN)], [['macusage-two', 3 * MIN], ['jicate-1', MIN], [null, MIN]]);
     expect(on('aiece', mac).text).toBe('1 computer now: the Mac (push of Tue 1 Dec, 3:20 pm).');
     expect(on('aimech', mac).text).toBe('1 computer now: the Mac "two" (push of Tue 1 Dec, 3:38 pm).');
-    expect(macLines(mac)).toEqual([]);
+    expect(macLines(mac)).toHaveLength(2);
   });
 
   it('takes the newest of a feed\'s own readings', () => {
@@ -317,15 +369,17 @@ describe('the Mac', () => {
     for (const label of [null, 'renamed-away']) {
       const mac = view([row(label, 5 * MIN)]);
       expect(on('aiece', mac).count).toBe(0);
-      expect(macLines(mac)).toEqual(['The Mac: signed in to an account that is not on this list (push of Tue 1 Dec, 3:35 pm).']);
+      expect(macLines(mac)).toEqual([
+        'The Mac: on an account that is not on this list at its push of Tue 1 Dec, 3:35 pm; tabs already open may still be on another.'
+      ]);
     }
   });
 
-  it('no row, no table and a failed read are three different sentences, and none of them says the Mac is not on it', () => {
+  it('no row, no table and a failed read are three different sentences, and the rows claim nothing about the Mac', () => {
     const reads: MacRead[] = [{ kind: 'ok', rows: [] }, { kind: 'missing' }, { kind: 'failed' }];
     const views = reads.map((r) => macView(r, [], LABELS, NOW));
     expect(new Set(views.map((v) => macLines(v)[0])).size).toBe(3);
-    for (const v of views) expect(on('aiece', v).text).not.toBe(NONE);
+    for (const v of views) expect(on('aiece', v).text).not.toMatch(/Mac/);
     expect(nowOn('aiece', [box(B2)], FOUR, {}, views[1]).text).toBe('1 computer now: Box 2 (4 JICATE workers).');
   });
 });
@@ -372,7 +426,21 @@ const THROWS = {
   }
 };
 
-const took = (label: string, host: string | null, msAgo: number, granted = true): Row => ({ label, host, granted, fetched_at: ago(msAgo) });
+const took = (label: string, host: string | null, msAgo: number, granted = true, job_id: string | null = null): Row => ({
+  label,
+  host,
+  granted,
+  job_id,
+  fetched_at: ago(msAgo)
+});
+/** An automatic key check, or any other job, as the job table holds it. */
+const job = (id: string, claimedAgo: number, over: Row = {}): Row => ({
+  id,
+  app_slug: 'control-tower',
+  job_type: 'system.account_probe',
+  claimed_at: ago(claimedAgo),
+  ...over
+});
 
 describe('readKeyTakers (the last 24 hours)', () => {
   const read = async (rows: Row[], label = 'aiece', opts = {}) =>
@@ -391,7 +459,7 @@ describe('readKeyTakers (the last 24 hours)', () => {
       took('some-box-key', 'Biometric', MIN),
       took('aiece', B2, 24 * 60 * MIN + 1000)
     ];
-    expect(await read(rows)).toBe('Last 24 hours: no computer took its key.');
+    expect(await read(rows)).toBe('Last 24 hours: no computer took its key (key checks not counted).');
     expect(await read(rows, 'aimech')).toContain('1 computer took its key: Box 1');
   });
 
@@ -407,29 +475,73 @@ describe('readKeyTakers (the last 24 hours)', () => {
   it('a day with more rows than one read brings says how far back it goes, for every account', async () => {
     const rows = [...Array.from({ length: 1500 }, (_, i) => took('aiece', 'Biometric', i * 3600)), took('aimech', B2, 20 * 60 * MIN)];
     expect(await read(rows)).toBe(
-      'Since Tue 1 Dec, 2:40 pm (could not count all 24 hours): 1 computer took its key: Box 1 (last Tue 1 Dec, 3:40 pm).'
+      'Since Tue 1 Dec, 2:40 pm: 1 computer took its key: Box 1 (last Tue 1 Dec, 3:40 pm).'
     );
     // Box 2's old one could not be read: it may not be said that nobody took it in 24 hours
-    expect(await read(rows, 'aimech')).toBe('Since Tue 1 Dec, 2:40 pm (could not count all 24 hours): no computer took its key.');
+    expect(await read(rows, 'aimech')).toBe('Since Tue 1 Dec, 2:40 pm: no computer took its key (key checks not counted).');
   });
 
   it('notices the cut also when the database hands out fewer rows, or gives no total', async () => {
     const rows = Array.from({ length: 300 }, () => took('aiece', 'Biometric', MIN));
-    expect(await read(rows, 'aiece', { maxRows: 200 })).toContain('could not count all');
+    expect(await read(rows, 'aiece', { maxRows: 200 })).toContain('Since Tue');
     expect(await read(rows, 'aiece', { noCount: true })).toContain('Last 24 hours');
     const full = Array.from({ length: 1000 }, () => took('aiece', 'Biometric', MIN));
     expect(await read(full)).toContain('Last 24 hours');
-    expect(await read(full, 'aiece', { noCount: true })).toContain('could not count all');
-    expect(await read(rows, 'aiece', { maxRows: 0 })).toContain('could not read');
+    expect(await read(full, 'aiece', { noCount: true })).toContain('Since Tue');
+    expect(await read(rows, 'aiece', { maxRows: 0 })).toContain('not known just now');
+  });
+
+  describe('automatic key checks', () => {
+    const rows = [took('aiece', B2, MIN, true, 'check'), took('aiece', 'Biometric', 2 * MIN), took('aimech', B2, 5 * MIN, true, 'real')];
+    const withJobs = async (jobs: Row[], opts = {}) =>
+      readKeyTakers(fakeDb({ ai_account_key_fetches: rows, ai_jobs: jobs }, opts).admin, ['aiece', 'aimech'], NOW);
+
+    it('are left out, by the job the log says the worker was running; a job\'s own fetch stays', async () => {
+      const got = await withJobs([job('check', 2 * MIN), job('real', 6 * MIN, { app_slug: 'spotted', job_type: 'reel.read' })]);
+      expect(keyTakersText(got.get('aiece'))).toBe('Last 24 hours: 1 computer took its key: Box 1 (last Tue 1 Dec, 3:38 pm).');
+      expect(keyTakersText(got.get('aimech'))).toContain('1 computer took its key: Box 2');
+      expect(got.get('aiece')).toMatchObject({ checks: 'out' });
+    });
+
+    it('another app\'s job of the same kind, or another kind of job, is not a check', async () => {
+      expect(keyTakersText((await withJobs([job('check', 2 * MIN, { job_type: 'system.other' })])).get('aiece'))).toContain('2 computers');
+      expect(keyTakersText((await withJobs([job('check', 2 * MIN, { app_slug: 'spotted' })])).get('aiece'))).toContain('2 computers');
+    });
+
+    it('claimed just before the 24 hours are found too, older ones are not read', async () => {
+      const edge = (claimed: number) =>
+        readKeyTakers(
+          fakeDb({ ai_account_key_fetches: [took('aiece', B2, 24 * 60 * MIN - 1000, true, 'check')], ai_jobs: [job('check', claimed)] }).admin,
+          ['aiece'],
+          NOW
+        );
+      expect(keyTakersText((await edge(24 * 60 * MIN + 5 * MIN)).get('aiece'))).toContain('no computer');
+      expect(keyTakersText((await edge(26 * 60 * MIN)).get('aiece'))).toContain('1 computer');
+    });
+
+    it('that cannot all be read stay in, and that is said', async () => {
+      const many = Array.from({ length: 1001 }, (_, i) => job(`c${i}`, MIN));
+      expect((await withJobs([job('check', MIN), ...many])).get('aiece')).toMatchObject({ checks: 'in', hosts: [{ host: B2 }, { host: 'Biometric' }] });
+      for (const fail of [DOWN.fail, THROWS.fail]) {
+        const got = await withJobs([job('check', MIN)], { fail: (t: string) => (t === 'ai_jobs' ? fail() : null) });
+        expect(got.get('aiece')).toMatchObject({ kind: 'ok', checks: 'unread' });
+      }
+      expect((await withJobs([job('check', MIN)], { noCount: true })).get('aiece')).toMatchObject({ checks: 'in' });
+    });
+  });
+
+  it('"no computer" says that key checks are not counted, unless they are', () => {
+    expect(keyTakersText(OF_KEY)).toBe('Last 24 hours: no computer took its key (key checks not counted).');
+    expect(keyTakersText({ ...OF_KEY, checks: 'in' })).toBe('Last 24 hours: no computer took its key.');
   });
 
   it('a failed read is said for every account, whether it answers with an error or throws', async () => {
     for (const opts of [DOWN, THROWS]) {
       for (const label of ['aiece', 'aimech']) {
-        expect(await read([], label, opts)).toBe('Last 24 hours: could not read which computers took its key.');
+        expect(await read([], label, opts)).toBe('Keys taken: not known just now.');
       }
     }
-    expect(keyTakersText(undefined)).toContain('could not read');
+    expect(keyTakersText(undefined)).toContain('not known just now');
   });
 });
 
@@ -465,8 +577,8 @@ describe('readUsedFor (what it is used for)', () => {
   });
 
   it('no usage, and nothing but key checks: no JICATE job', async () => {
-    expect(await read([])).toBe('Used for, last 24 hours: no JICATE job.');
-    expect(await read([run('control-tower', 'system.account_probe')])).toBe('Used for, last 24 hours: no JICATE job.');
+    expect(await read([])).toBe('Used for, last 24 hours: no JICATE job (test runs not counted).');
+    expect(await read([run('control-tower', 'system.account_probe')])).toBe('Used for, last 24 hours: no JICATE job (test runs not counted).');
   });
 
   it('a day with more runs than one read brings says how far back it goes, for every account', async () => {
@@ -474,14 +586,14 @@ describe('readUsedFor (what it is used for)', () => {
       run('rigs', 'mail.sort', { account: 'aimech', invoked_at: ago(20 * 60 * MIN) }),
       ...Array.from({ length: 1500 }, (_, i) => run('spotted', 'reel.read', { invoked_at: ago(i * 3600) }))
     ];
-    expect(await read(rows)).toBe('Used for, since Tue 1 Dec, 2:40 pm (could not count all 24 hours): spotted · reel.read (1000 runs).');
-    expect(await read(rows, 'aimech')).toBe('Used for, since Tue 1 Dec, 2:40 pm (could not count all 24 hours): no JICATE job.');
+    expect(await read(rows)).toBe('Used for, since Tue 1 Dec, 2:40 pm: spotted · reel.read (1000 runs).');
+    expect(await read(rows, 'aimech')).toBe('Used for, since Tue 1 Dec, 2:40 pm: no JICATE job (test runs not counted).');
   });
 
   it('a failed read is said', async () => {
-    for (const opts of [DOWN, THROWS]) expect(await read([], 'aiece', opts)).toBe('Used for: could not read.');
-    expect(await read([run('a', 'b')], 'aiece', { maxRows: 0 })).toBe('Used for: could not read.');
-    expect(usedForText(undefined)).toBe('Used for: could not read.');
+    for (const opts of [DOWN, THROWS]) expect(await read([], 'aiece', opts)).toBe('Used for: not known just now.');
+    expect(await read([run('a', 'b')], 'aiece', { maxRows: 0 })).toBe('Used for: not known just now.');
+    expect(usedForText(undefined)).toBe('Used for: not known just now.');
   });
 });
 
@@ -510,36 +622,36 @@ describe('readAccountUsers (one round of reads, kept for a minute)', () => {
   beforeEach(() => forgetAccountUsers());
   const LABELS = Array.from({ length: 9 }, (_, i) => `acc${i}`);
 
-  it('asks three times for nine accounts, once per table, and not again within a minute', async () => {
+  it('asks four times for nine accounts, once per table, and not again within a minute', async () => {
     const db = fakeDb({});
     await readAccountUsers(db.admin, LABELS, [], NOW);
-    expect(db.asked.map((a) => a.table).sort()).toEqual(['ai_account_key_fetches', 'ai_mac_signin', 'ai_usage']);
+    expect(db.asked.map((a) => a.table).sort()).toEqual(['ai_account_key_fetches', 'ai_jobs', 'ai_mac_signin', 'ai_usage']);
     expect(Math.max(...db.asked.map((a) => a.limit))).toBeLessThanOrEqual(1000);
     for (let t = 10_000; t < KEEP_MS; t += 10_000) await readAccountUsers(db.admin, [...LABELS].reverse(), [], NOW + t);
-    expect(db.asked).toHaveLength(3);
+    expect(db.asked).toHaveLength(4);
     await readAccountUsers(db.admin, LABELS, [], NOW + KEEP_MS);
-    expect(db.asked).toHaveLength(6);
+    expect(db.asked).toHaveLength(8);
   });
 
   it('two pages opened at once share one round', async () => {
     const db = fakeDb({});
     await Promise.all([readAccountUsers(db.admin, LABELS, [], NOW), readAccountUsers(db.admin, LABELS, [], NOW)]);
-    expect(db.asked).toHaveLength(3);
+    expect(db.asked).toHaveLength(4);
   });
 
   it('asks again when an account was added, and never keeps a failed round', async () => {
     const db = fakeDb({});
     await readAccountUsers(db.admin, LABELS, [], NOW);
     expect((await readAccountUsers(db.admin, [...LABELS, 'new'], [], NOW + 1)).keyTakers.has('new')).toBe(true);
-    expect(db.asked).toHaveLength(6);
-    for (const table of ['ai_mac_signin', 'ai_account_key_fetches', 'ai_usage']) {
+    expect(db.asked).toHaveLength(8);
+    for (const table of ['ai_mac_signin', 'ai_account_key_fetches', 'ai_usage', 'ai_jobs']) {
       forgetAccountUsers();
       let down = true;
       const flaky = fakeDb({}, { fail: (t) => (down && t === table ? { code: '57014', message: 'down' } : null) });
       await readAccountUsers(flaky.admin, LABELS, [], NOW);
       down = false;
       await readAccountUsers(flaky.admin, LABELS, [], NOW + 1);
-      expect(flaky.asked, table).toHaveLength(6);
+      expect(flaky.asked, table).toHaveLength(8);
     }
   });
 
@@ -569,7 +681,7 @@ describe('readAccountUsers (one round of reads, kept for a minute)', () => {
         expect(failed[['ai_mac_signin', 'ai_account_key_fetches', 'ai_usage'].indexOf(table)], table).toBe('failed');
         hangs = false;
         await readAccountUsers(db.admin, ['acc0'], [], NOW + READ_TIMEOUT_MS);
-        expect(db.asked, table).toHaveLength(6);
+        expect(db.asked, table).toHaveLength(8);
         expect(vi.getTimerCount()).toBe(0);
       } finally {
         vi.useRealTimers();

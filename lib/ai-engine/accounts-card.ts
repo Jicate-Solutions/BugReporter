@@ -104,9 +104,10 @@ export type BoxLine = {
   /**
    * Workers not heard from within the alive window, with the last time. A
    * worker is heard from only when it asks for a job, so one that is busy with
-   * a job goes quiet: quiet says nothing about whether it is running.
+   * a job goes quiet: quiet says nothing about whether it is running. `set` =
+   * the account the Tower gives it, as in aliveWorkersOn; undefined = not known.
    */
-  quietWorkers: { name: string; seenAt: string }[];
+  quietWorkers: { name: string; seenAt: string; set: string | undefined }[];
   /** What the Tower gives everything on the box ('default' = own sign-in); undefined = no choice made for the box. */
   target: string | undefined;
   /** When the box helper was last heard from; null = never. */
@@ -168,7 +169,7 @@ export function boxLines(boxRows: BoxRow[], runners: CardRunner[], now: number, 
       const quietWorkers: BoxLine['quietWorkers'] = [];
       rs.forEach((r, i) => {
         const mine = workerOn[i];
-        if (now - new Date(r.last_seen_at).getTime() >= WORKER_ALIVE_MS) quietWorkers.push({ name: r.name, seenAt: r.last_seen_at });
+        if (now - new Date(r.last_seen_at).getTime() >= WORKER_ALIVE_MS) quietWorkers.push({ name: r.name, seenAt: r.last_seen_at, set: mine });
         else if (mine === undefined) aliveWorkersUnknown.push(r.name);
         else aliveWorkersOn[mine] = [...(aliveWorkersOn[mine] ?? []), r.name];
       });

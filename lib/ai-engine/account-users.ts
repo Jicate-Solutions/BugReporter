@@ -17,7 +17,7 @@
  * Whatever is not known is said to be not known, and a read that failed or was
  * cut short is said too: neither ever shows as nobody using the account.
  *
- * Cost: three reads for the whole card, one per table, whatever the number of
+ * Cost: four reads for the whole card, one per table, whatever the number of
  * accounts, kept for a minute (readAccountUsers), so the page re-reading itself
  * every 10 seconds does not repeat them.
  *
@@ -26,12 +26,12 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { ago } from '@/lib/ai-engine/admin';
-import { PROBE_JOB_TYPE } from '@/lib/ai-engine/accounts';
+import { PROBE_APP_SLUG, PROBE_JOB_TYPE, type CheckKind } from '@/lib/ai-engine/accounts';
 import { boxName, OWN, UNKNOWN_HOST, type BoxLine } from '@/lib/ai-engine/accounts-card';
 import { istDateTime } from '@/lib/ai-engine/india-time';
 import { MAC_SIGNIN_TABLE, tableMissing } from '@/lib/ai-engine/mac-usage';
 
-/** The Mac pushes every 30 minutes. An older push says nothing about now. */
+/** The Mac pushes every 10 minutes (and reads the usage every 30). A push older than this says nothing about now. */
 export const MAC_FRESH_MS = 45 * 60_000;
 const CLOCK_SLACK_MS = 2 * 60_000;
 export const DAY_MS = 24 * 60 * 60_000;
@@ -56,8 +56,14 @@ const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? on
 
 export const UNSEEN_NOTE =
   'People signed in on other laptops, phones or browsers cannot be seen from here.';
-export const COVERAGE_NOTE =
-  '"Now" covers each box\'s own setting, the JICATE workers and the Mac. It does not cover MyJKKN\'s own helpers, which ask for an account at each run: those show only under "took its key", where an automatic key check counts too. "Used for" has the jobs of the JICATE workers only, without key checks. A JICATE worker set to an account that is full can be running on another one for 30 minutes at a time, or for up to 6 hours when the account\'s key failed.';
+export const COVERAGE_TITLE = 'What these lines can and cannot see';
+export const COVERAGE_NOTES = [
+  '"Now" and "set to it" cover each box\'s own setting, the JICATE workers and the Mac\'s latest push.',
+  'MyJKKN\'s own helpers pick an account at each run. A run that takes a key shows under "took its key"; a run on the box\'s own sign-in shows nowhere. So an account nobody is set to can still be in use.',
+  '"Took its key" leaves automatic key checks out. A JICATE worker remembers a key for 10 minutes, so not every job takes it again.',
+  '"Used for" has the jobs of the JICATE workers only, without test runs and automatic key checks.',
+  'A JICATE worker set to an account that is full can be on another one for 30 minutes at a time. When the account\'s key is missing or refused, it can be on another one for as long as that lasts (the key is tried again every 6 hours).'
+];
 
 // ── the Mac ────────────────────────────────────────────────────────────────
 
@@ -118,16 +124,17 @@ export function macView(read: MacRead, accounts: ReportedReading[], labels: stri
 
 const upper = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
-/** The Macs for the whole card: what no account's own line already says. */
+/** The Macs, once for the whole card. */
 export function macLines(mac: MacView): string[] {
   if (mac.kind === 'missing') return ['The Mac is not counted yet: which account it is signed in to is not stored here.'];
   if (mac.kind === 'failed') return ['The Mac: could not read which account it is signed in to.'];
   if (!mac.feeds.length) return ['The Mac: not known. It has not said which account it is signed in to yet.'];
-  return mac.feeds.flatMap((f) => {
+  return mac.feeds.map((f) => {
     const name = upper(f.name);
-    if (f.kind === 'stale') return [`${name}: not known now. Its latest push that named its account was ${at(f.at)}.`];
-    if (f.kind === 'unsaid') return [`${name}: not known now. Its latest push did not say which account it is signed in to.`];
-    return f.label === null ? [`${name}: signed in to an account that is not on this list (push of ${at(f.at)}).`] : [];
+    const where = f.label === null ? 'an account that is not on this list' : f.label;
+    if (f.kind === 'stale') return `${name}: not known now. It was on ${where} at its push of ${at(f.at)}.`;
+    if (f.kind === 'unsaid') return `${name}: not known now. It was on ${where} at its push of ${at(f.at)}, and a later push did not say.`;
+    return `${name}: on ${where} at its push of ${at(f.at)}; tabs already open may still be on another.`;
   });
 }
 
@@ -154,29 +161,23 @@ function quietGroups(b: BoxLine, now: number): { n: number; words: string }[] {
 }
 
 /** The workers of a box that is on this account. `names` = the live ones set to it. */
-function workersOfBox(b: BoxLine, names: string[], now: number): string {
+function workersOfBox(b: BoxLine, names: string[]): string {
   if (!b.workers.length) return 'no JICATE workers';
-  const parts: string[] = [];
-  const elsewhere = Object.keys(b.aliveWorkersOn).map(accountWords);
-  if (names.length) parts.push(jicateWorkers(names.length));
+  if (names.length === b.workers.length) return jicateWorkers(names.length);
+  if (names.length) return `${names.length} of its ${b.workers.length} JICATE workers`;
   // A worker changes account between jobs, so a job still running may be on this account.
-  else if (elsewhere.length) parts.push(`JICATE workers set to ${elsewhere.join(' and ')} from their next job`);
-  else if (b.aliveWorkersUnknown.length) parts.push('account of its JICATE workers not known');
-  for (const g of quietGroups(b, now)) parts.push(`${parts.length ? `${g.n} more` : jicateWorkers(g.n)} ${g.words}`);
-  return parts.join('; ');
+  const elsewhere = Object.keys(b.aliveWorkersOn).map(accountWords);
+  if (elsewhere.length) return `JICATE workers set to ${elsewhere.join(' and ')} from their next job`;
+  if (b.aliveWorkersUnknown.length) return 'account of its JICATE workers not known';
+  return `${jicateWorkers(b.workers.length)}, not heard from just now`;
 }
 
-/**
- * A box the Tower has told to change account, and that has not reported the
- * change: it may be on either one. With an own Windows sign-in on either side
- * it may be on any account at all.
- */
-function movingFor(b: BoxLine, label: string): boolean {
-  if (b.helper === 'none' || b.on === undefined || b.target === undefined || b.target === b.on) return false;
-  return [b.on, b.target].some((l) => l === label || l === OWN);
+/** The Tower has told the box to change account, and the box has not reported the change: it may be on either one. */
+function switching(b: BoxLine): boolean {
+  return b.helper !== 'none' && b.on !== undefined && b.target !== undefined && b.target !== b.on;
 }
 
-function movingText(b: BoxLine, now: number): string {
+function switchingText(b: BoxLine, now: number): string {
   const was =
     b.helper === 'silent' && b.seenAt
       ? `silent for ${span(b.seenAt, now)}, last on ${accountWords(b.on as string)}`
@@ -185,11 +186,14 @@ function movingText(b: BoxLine, now: number): string {
   return `${b.name} (${was}, switching to ${accountWords(b.target as string)}${workers})`;
 }
 
-/** Why a box not counted on an account may still be on it, or null when it is known to be on another one. */
+/** Why a box may be on any account at all, or null when it is known to be on one. */
 function notKnown(b: BoxLine, now: number): string | null {
   if (b.helper === 'none') return `${b.name} (its box helper has never reported)`;
+  if (b.on !== undefined && switching(b)) {
+    return b.helper === 'silent' || b.on === OWN || b.target === OWN ? switchingText(b, now) : null;
+  }
   if (b.helper === 'silent') {
-    // Silent: it may have switched since, so this holds for every account, also the one it was last on.
+    // Silent: it may have switched since, also away from the account it was last on.
     const quiet = b.seenAt ? ` for ${span(b.seenAt, now)}` : '';
     const last = b.on === undefined ? '' : `, last on ${accountWords(b.on)}`;
     return `${b.name} (silent${quiet}${last})`;
@@ -199,75 +203,115 @@ function notKnown(b: BoxLine, now: number): string | null {
   return null;
 }
 
+export type ReadFailed = { boxes?: boolean; workers?: boolean; keys?: boolean; pick?: boolean };
+
+const whereOf = (b: BoxLine) => (b.host === UNKNOWN_HOST ? 'on a computer that gave no name' : `on ${b.name}`);
+
+const quietText = (b: BoxLine, n: number) => `${jicateWorkers(n)} ${whereOf(b)} set to it, not heard from just now`;
+
+/** What is not known now, once for the whole card: the boxes and workers that may be on any account. */
+export function unknownNow(lines: BoxLine[], now: number, failed: ReadFailed = {}): string[] {
+  const parts: string[] = [];
+  for (const b of failed.boxes ? [] : lines) {
+    const why = b.host === UNKNOWN_HOST ? null : notKnown(b, now);
+    if (why) parts.push(why);
+    for (const g of quietGroups(b, now)) parts.push(`${jicateWorkers(g.n)} ${whereOf(b)} (${g.words})`);
+    if (b.aliveWorkersUnknown.length) {
+      const reason = failed.pick ? 'could not read what "auto" gives' : 'the account is picked at each job';
+      parts.push(`${jicateWorkers(b.aliveWorkersUnknown.length)} ${whereOf(b)} (${reason})`);
+    }
+    // Said already when the whole box is on its own sign-in, or on its way to or from it.
+    const own = b.aliveWorkersOn[OWN] ?? [];
+    if (own.length && b.on !== OWN && b.target !== OWN) {
+      parts.push(`${jicateWorkers(own.length)} ${whereOf(b)} (on the own Windows sign-in, which can be any account)`);
+    }
+  }
+  const unread = [
+    ...(failed.boxes ? ['the boxes'] : []),
+    ...(failed.workers ? ['the JICATE workers'] : []),
+    ...(failed.keys ? ['the saved keys'] : [])
+  ];
+  return [
+    ...(parts.length ? [`Not known now: ${parts.join(', ')}.`] : []),
+    ...(unread.length ? [`Could not read ${unread.join(' and ')} just now.`] : [])
+  ];
+}
+
+/**
+ * Why work set to this account may be running on another one, or null. Only
+ * what the page knows: its reading, the latest check of its key, and whether a
+ * key is saved (a worker may still hold one in a file of its own).
+ */
+export function troubleOf(full: boolean, check: CheckKind | undefined, hasKey: boolean | undefined): string | null {
+  if (check === 'key-rejected') return 'its key is refused';
+  if (check === 'blocked') return 'it is blocked';
+  if (hasKey === false) return 'it has no key saved in the Control Tower';
+  if (full) return 'it reads full';
+  if (check === 'no-allowance') return 'it had no allowance left at its last check';
+  return null;
+}
+
 /**
  * The computers on one account right now: how many, and which. A box counts by
  * its helper's own report, unless the Tower has told it to change account since
  * (then it is not known); a box not on the account counts when a live worker
- * of it is set to the account. A quiet worker counts nowhere: it may be in a job. A worker whose computer is not known is named,
- * never counted as a computer.
+ * of it is set to the account. A quiet worker counts nowhere: it may be in a
+ * job. When the account cannot be used (`trouble`), what is set to it is named
+ * but not counted as using it. Only what is about this account is said here;
+ * the rest is said once, by unknownNow and macLines.
+ * `nothing` = nothing is set to it, as far as is known.
  */
 export function usersNow(
   label: string,
   lines: BoxLine[],
   mac: MacView,
   now: number,
-  failed: { boxes?: boolean; workers?: boolean; pick?: boolean } = {}
-): { count: number; text: string } {
+  failed: ReadFailed = {},
+  trouble: string | null = null
+): { count: number; text: string; nothing: boolean } {
   const on: string[] = [];
   const unknown: string[] = [];
-  const unread: string[] = [];
+  let loose = false; // something whose setting is not known
 
-  if (failed.boxes) unread.push('the boxes');
-  if (failed.workers) unread.push('the JICATE workers');
   // Without the boxes table a worker's account cannot be told either (the box's choice comes first).
   for (const b of failed.boxes ? [] : lines) {
     const names = b.aliveWorkersOn[label] ?? [];
-    const where = b.host === UNKNOWN_HOST ? 'on a computer that gave no name' : `on ${b.name}`;
-    const moving = movingFor(b, label);
-    const whole = b.helper === 'alive' && b.on === label && !moving;
+    const quiet = b.quietWorkers.filter((w) => w.set === label);
+    const why = notKnown(b, now);
+    if (b.aliveWorkersUnknown.length || b.quietWorkers.some((w) => w.set === undefined)) loose = true;
     if (b.host === UNKNOWN_HOST) {
-      if (names.length) unknown.push(`${jicateWorkers(names.length)} ${where} (${names.join(', ')})`);
-    } else if (moving) {
-      unknown.push(movingText(b, now));
-    } else if (whole) {
-      on.push(failed.workers ? b.name : `${b.name} (${workersOfBox(b, names, now)})`);
+      if (names.length) unknown.push(`${jicateWorkers(names.length)} ${whereOf(b)} (${names.join(', ')})`);
+      if (quiet.length) unknown.push(quietText(b, quiet.length));
+    } else if (switching(b) && (b.on === label || b.target === label)) {
+      unknown.push(switchingText(b, now));
+    } else if (b.helper === 'alive' && b.on === label) {
+      on.push(failed.workers ? b.name : `${b.name} (${workersOfBox(b, names)})`);
     } else if (names.length) {
-      const elsewhere = notKnown(b, now) === null ? `; the box itself is on ${b.on}` : '';
+      const elsewhere = why === null ? `; the box itself is on ${b.on}` : '';
       on.push(`${b.name} (${jicateWorkers(names.length)} set to it: ${names.join(', ')}${elsewhere})`);
+    } else if (why && (b.on === label || b.target === label)) {
+      unknown.push(why);
     } else {
-      const why = notKnown(b, now);
-      if (why) unknown.push(why);
+      if (why && b.target === undefined && b.on !== OWN) loose = true;
+      if (quiet.length) unknown.push(quietText(b, quiet.length));
     }
-    if (b.aliveWorkersUnknown.length) {
-      const why = failed.pick ? 'could not read what "auto" gives' : 'the account is picked at each job';
-      unknown.push(`${jicateWorkers(b.aliveWorkersUnknown.length)} ${where} (${why})`);
-    }
-    // Workers on the own Windows sign-in of a box that is itself on a named account (or of no known box).
-    const own = b.aliveWorkersOn[OWN] ?? [];
-    if (own.length && !moving && (b.host === UNKNOWN_HOST || notKnown(b, now) === null)) {
-      unknown.push(`${jicateWorkers(own.length)} ${where} (on the own Windows sign-in, which can be any account)`);
-    }
-    // Said with the box itself when the box is on this account.
-    for (const g of whole ? [] : quietGroups(b, now)) unknown.push(`${jicateWorkers(g.n)} ${where} (${g.words})`);
   }
 
-  const feeds = mac.kind === 'ok' ? mac.feeds : [];
-  for (const f of feeds.filter((x) => x.label === label)) {
-    if (f.kind === 'on') on.push(`${f.name} (push of ${at(f.at)})`);
-    if (f.kind === 'stale') unknown.push(`${f.name} (last push ${at(f.at)} was on this account)`);
-    if (f.kind === 'unsaid') unknown.push(`${f.name} (on this account ${at(f.at)}, a later push did not say)`);
-  }
-  if (mac.kind === 'failed') unread.push('the Mac');
+  const feeds = mac.kind === 'ok' ? mac.feeds.filter((f) => f.label === label) : [];
+  const macOn = feeds.filter((f) => f.kind === 'on').map((f) => `${f.name} (push of ${at(f.at)})`);
+  for (const f of feeds.filter((x) => x.kind !== 'on')) unknown.push(`${f.name} (on this account at its push of ${at(f.at)})`);
 
+  const counted = [...(trouble ? [] : on), ...macOn];
   const parts: string[] = [];
-  if (on.length) parts.push(`${count(on.length, 'computer')} now: ${on.join(', ')}.`);
-  else if (!unknown.length && !unread.length) {
-    const macKnown = feeds.length > 0 && feeds.every((f) => f.kind === 'on');
-    parts.push(macKnown ? 'No box, JICATE worker or Mac seen on it now.' : 'No box or JICATE worker seen on it now. The Mac: not known.');
-  }
+  if (counted.length) parts.push(`${count(counted.length, 'computer')} now: ${counted.join(', ')}.`);
+  if (trouble && on.length) parts.push(`Set to it: ${on.join(', ')}; but ${trouble}, so they may be on another account.`);
   if (unknown.length) parts.push(`Not known now: ${unknown.join(', ')}.`);
-  if (unread.length) parts.push(`Could not read ${unread.join(' and ')} just now.`);
-  return { count: on.length, text: parts.join(' ') };
+  if (parts.length) return { count: counted.length, text: parts.join(' '), nothing: false };
+  const text =
+    failed.boxes || failed.workers
+      ? 'Boxes and JICATE workers: not known just now.'
+      : `No box or JICATE worker is ${loose ? 'known to be ' : ''}set to it.`;
+  return { count: 0, text, nothing: true };
 }
 
 // ── the last 24 hours: who took the key ────────────────────────────────────
@@ -281,13 +325,18 @@ export type KeyTakers =
       nameless: string | null;
       /** Set when the read was cut: it goes back to this time only. */
       cutAt: string | null;
+      /** Were the automatic key checks left out? 'in' = they could not be told apart; 'unread' = that read failed. */
+      checks: 'out' | 'in' | 'unread';
     }
   | { kind: 'failed' };
 
+const windowOf = (cutAt: string | null) => (cutAt ? `Since ${at(cutAt)}` : 'Last 24 hours');
+const nobodyTook = (t: KeyTakers | undefined) => t?.kind === 'ok' && !t.hosts.length && !t.nameless;
+
 export function keyTakersText(t: KeyTakers | undefined): string {
-  if (!t || t.kind === 'failed') return 'Last 24 hours: could not read which computers took its key.';
-  const window = t.cutAt ? `Since ${at(t.cutAt)} (could not count all 24 hours)` : 'Last 24 hours';
-  if (!t.hosts.length && !t.nameless) return `${window}: no computer took its key.`;
+  if (!t || t.kind === 'failed') return 'Keys taken: not known just now.';
+  const window = windowOf(t.cutAt);
+  if (nobodyTook(t)) return `${window}: no computer took its key${t.checks === 'out' ? ' (key checks not counted)' : ''}.`;
   const named = t.hosts.map((h) => `${boxName(h.host)} (last ${at(h.at)})`);
   // A nameless one may be one of the named computers, so it is never added to the count.
   const nameless = t.nameless ? `a computer that gave no name took it (last ${at(t.nameless)})` : null;
@@ -306,28 +355,58 @@ function cutOff(times: string[], total: number | null): string | null {
 }
 
 /**
+ * The ids of the automatic key checks of the last 24 hours. The key log has no
+ * mark of its own for a check, but a worker's fetch is logged with the job it
+ * was running, and a check is a job of its own kind. 'in' = there
+ * are more than one read brings, 'unread' = the read failed: a check cannot be told from a job.
+ */
+async function readCheckIds(admin: SupabaseClient, now: number): Promise<Set<string> | 'in' | 'unread'> {
+  try {
+    const { data, error, count: total } = await admin
+      .from('ai_jobs')
+      .select('id', { count: 'exact' })
+      .eq('app_slug', PROBE_APP_SLUG)
+      .eq('job_type', PROBE_JOB_TYPE)
+      // An hour more: a check claimed just before the 24 hours can take its key inside them.
+      .gte('claimed_at', new Date(now - DAY_MS - 60 * 60_000).toISOString())
+      .order('claimed_at', { ascending: false })
+      .limit(MAX_ROWS);
+    if (error) throw error;
+    const rows = (data ?? []) as { id: string }[];
+    return (total ?? MAX_ROWS) > rows.length ? 'in' : new Set(rows.map((r) => r.id));
+  } catch (e) {
+    console.error('[ai-engine/account-users] key checks not read:', (e as Error)?.message);
+    return 'unread';
+  }
+}
+
+/**
  * The computers that took each account's key in the last 24 hours (given only,
- * a refused request is no use of the account). One read for all accounts,
- * newest first. Box 1's helpers ask at every run, so a day can hold more rows
+ * a refused request is no use of the account), automatic key checks left out
+ * when they can be told apart. One read of the log for all accounts, newest first. Box 1's helpers ask at every run, so a day can hold more rows
  * than one read brings: the answer then says how far back it goes.
  */
 export async function readKeyTakers(admin: SupabaseClient, labels: string[], now: number): Promise<Map<string, KeyTakers>> {
   try {
+    const checkIds = readCheckIds(admin, now); // never throws
     const { data, error, count: total } = await admin
       .from('ai_account_key_fetches')
-      .select('label, host, fetched_at', { count: 'exact' })
+      .select('label, host, job_id, fetched_at', { count: 'exact' })
       .in('label', labels)
       .eq('granted', true)
       .gte('fetched_at', new Date(now - DAY_MS).toISOString())
       .order('fetched_at', { ascending: false })
       .limit(MAX_ROWS);
     if (error) throw error;
-    const rows = (data ?? []) as { label: string; host: string | null; fetched_at: string }[];
+    const rows = (data ?? []) as { label: string; host: string | null; job_id: string | null; fetched_at: string }[];
+    const ids = await checkIds;
+    const checks = ids instanceof Set ? 'out' : ids;
+    const isCheck = (r: { job_id: string | null }) => ids instanceof Set && r.job_id != null && ids.has(r.job_id);
     const cutAt = cutOff(rows.map((r) => r.fetched_at), total);
     if (cutAt === '') throw new Error('nothing came back though there are rows');
     return new Map(
       labels.map((label) => {
-        const mine = rows.filter((r) => r.label === label);
+        const mine = rows.filter((r) => r.label === label && !isCheck(r));
         const hosts = new Map<string, { host: string; at: string }>();
         for (const r of mine) {
           // Newest first, so the first one seen of a computer is its last time. Capital letters do not matter.
@@ -335,7 +414,7 @@ export async function readKeyTakers(admin: SupabaseClient, labels: string[], now
           if (key !== undefined && !hosts.has(key)) hosts.set(key, { host: r.host as string, at: r.fetched_at });
         }
         const nameless = mine.find((r) => r.host == null)?.fetched_at ?? null;
-        return [label, { kind: 'ok', hosts: [...hosts.values()], nameless, cutAt }];
+        return [label, { kind: 'ok', hosts: [...hosts.values()], nameless, cutAt, checks }];
       })
     );
   } catch (e) {
@@ -351,15 +430,15 @@ export type UsedFor =
   | { kind: 'failed' };
 
 export function usedForText(u: UsedFor | undefined): string {
-  if (!u || u.kind === 'failed') return 'Used for: could not read.';
-  const window = u.cutAt ? `since ${at(u.cutAt)} (could not count all 24 hours)` : 'last 24 hours';
+  if (!u || u.kind === 'failed') return 'Used for: not known just now.';
+  const window = u.cutAt ? `since ${at(u.cutAt)}` : 'last 24 hours';
   const kinds = new Map<string, number>();
   for (const r of u.rows) {
     const name = `${r.app_slug ?? 'app not stated'} · ${r.job_type}`;
     kinds.set(name, (kinds.get(name) ?? 0) + 1);
   }
   const ranked = [...kinds].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  if (!ranked.length) return `Used for, ${window}: no JICATE job.`;
+  if (!ranked.length) return `Used for, ${window}: no JICATE job (test runs not counted).`;
   const top = ranked.slice(0, TOP_KINDS).map(([name, n]) => `${name} (${count(n, 'run')})`);
   const rest = ranked.slice(TOP_KINDS);
   if (rest.length) {
@@ -367,6 +446,38 @@ export function usedForText(u: UsedFor | undefined): string {
     top.push(`${count(rest.length, 'other kind')} of job (${count(restRuns, 'run')})`);
   }
   return `Used for, ${window}: ${top.join(', ')}.`;
+}
+
+/**
+ * The lines under one account. An account nothing is set to, whose key nobody
+ * took and that ran no job, gets one short line for the three answers.
+ */
+export function accountLines(
+  use: { text: string; nothing: boolean },
+  t: KeyTakers | undefined,
+  u: UsedFor | undefined
+): string[] {
+  const keysIdle = nobodyTook(t) || t?.kind !== 'ok';
+  const jobsIdle = u?.kind !== 'ok' || !u.rows.length;
+  if (!use.nothing || !keysIdle || !jobsIdle) return [use.text, keyTakersText(t), usedForText(u)];
+  const since = (cutAt: string | null) => (cutAt ? ` since ${at(cutAt)}` : '');
+  const keys = t?.kind === 'ok' ? `no key taken${since(t.cutAt)}` : 'keys taken not known';
+  const jobs = u?.kind === 'ok' ? `no JICATE job${since(u.cutAt)}` : 'jobs not known';
+  const aside = t?.kind === 'ok' && t.checks !== 'out' ? 'test runs aside' : 'key checks and test runs aside';
+  return [`${use.text} In 24 hours: ${keys}, ${jobs} (${aside}).`];
+}
+
+/** What is wrong with the 24-hour answers, once for the whole card. */
+export function dayLines(takers: KeyTakers | undefined, used: UsedFor | undefined): string[] {
+  const out: string[] = [];
+  if (!takers || takers.kind === 'failed') out.push('Could not read which computers took a key.');
+  else {
+    if (takers.cutAt) out.push(`Keys taken: could not count all 24 hours, only since ${at(takers.cutAt)}. An older use is not shown.`);
+    if (takers.checks !== 'out') out.push('Automatic key checks could not be told apart just now, so they count as taking a key.');
+  }
+  if (!used || used.kind === 'failed') out.push('Could not read what the accounts were used for.');
+  else if (used.cutAt) out.push(`Used for: could not count all 24 hours, only since ${at(used.cutAt)}.`);
+  return out;
 }
 
 /**
@@ -445,7 +556,7 @@ export function forgetAccountUsers(): void {
 }
 
 /**
- * The three reads together. A round is kept for a minute in this server
+ * The four reads together. A round is kept for a minute in this server
  * process, and asked again at once when the list of accounts changed or any of
  * its reads failed. Only for platform admins: the page calls this behind its
  * own check, and what is kept is the same for every one of them.
@@ -468,7 +579,9 @@ export async function readAccountUsers(
   const mine = { key, at: now, read };
   kept = mine;
   const got = await read;
-  const failed = [got.mac, ...got.keyTakers.values(), ...got.usedFor.values()].some((r) => r.kind === 'failed');
+  const failed =
+    [got.mac, ...got.keyTakers.values(), ...got.usedFor.values()].some((r) => r.kind === 'failed') ||
+    [...got.keyTakers.values()].some((r) => r.kind === 'ok' && r.checks === 'unread');
   if (failed && kept === mine) kept = null;
   return got;
 }
