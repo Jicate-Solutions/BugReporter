@@ -353,9 +353,11 @@ export default async function AiRoutinesPage({
               const a = readingOf.get(v.label) as AccountRow;
               const sub = subscriptions?.get(v.label);
               const use = usersNow(v.label, boxes, mac, now, useFailed);
-              // The Mac alone on an account is "in use" too.
-              const badges =
-                use.count > 0 && !v.inUse ? [{ tone: 'green' as const, text: 'In use' }, ...v.badges] : v.badges;
+              // "In use" goes by the line under it: the Mac alone counts too, and what is not known now does not.
+              const badges = [
+                ...(use.count > 0 ? [{ tone: 'green' as const, text: 'In use' }] : []),
+                ...v.badges.filter((b) => b.text !== 'In use')
+              ];
               return (
                 <div key={v.label} className="space-y-2">
                   <div className="flex flex-wrap items-center gap-2">
@@ -487,7 +489,11 @@ export default async function AiRoutinesPage({
                     <span className="font-medium">{b.name}</span>
                     <span className="text-muted-foreground">
                       {b.name === b.host ? '' : ` · ${b.host}`} ·{' '}
-                      {b.workers.length ? b.workers.join(', ') : 'no JICATE workers on it'}
+                      {runnersRes.failed
+                        ? 'could not read its JICATE workers'
+                        : b.workers.length
+                          ? b.workers.join(', ')
+                          : 'no JICATE workers on it'}
                     </span>
                   </div>
                   <BoxAccountEditor

@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS public.ai_mac_signin (
 
 ALTER TABLE public.ai_mac_signin ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.ai_mac_signin FROM anon, authenticated;
+GRANT ALL ON public.ai_mac_signin TO service_role;
 
 COMMENT ON TABLE public.ai_mac_signin IS
   'The Claude account a Mac usage feed was signed in to at its latest push (label NULL = an account not in ai_accounts). Written by /api/internal/ai-engine/usage-reading. Server (service role) only.';

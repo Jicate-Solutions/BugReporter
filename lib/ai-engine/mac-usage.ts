@@ -220,7 +220,8 @@ export async function recordMacSignIn(
       .from(MAC_SIGNIN_TABLE)
       .upsert({ runner, label, seen_at: new Date(now).toISOString() }, { onConflict: 'runner' })
       .abortSignal(stop.signal);
-    // The race is what ends the wait; the abort drops the request, so it cannot land later.
+    // The race is what ends the wait; the abort only lets go of the request. The
+    // database may still finish the write after that: it is the same row, true for this push.
     const late = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         reject(new Error('took too long'));

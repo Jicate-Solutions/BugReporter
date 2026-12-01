@@ -41,6 +41,15 @@ export const MAX_ROWS = 1000;
 const TOP_KINDS = 3;
 /** How long one round of reads is kept. */
 export const KEEP_MS = 60_000;
+/** The longest one read is waited for; after that it counts as failed. */
+export const READ_TIMEOUT_MS = 5_000;
+/**
+ * A worker quiet for less than this may be in a job: one try takes up to 10
+ * minutes, a full account adds another try, and after that it may pause for up
+ * to 30 minutes (jicate-ai-drain.mjs). Quiet for longer is still "not known",
+ * only without that guess.
+ */
+const MAY_BE_IN_JOB_MS = 60 * 60_000;
 
 const at = (iso: string) => istDateTime(Date.parse(iso));
 const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -48,7 +57,7 @@ const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? on
 export const UNSEEN_NOTE =
   'People signed in on other laptops, phones or browsers cannot be seen from here.';
 export const COVERAGE_NOTE =
-  '"Now" covers each box\'s own setting, the JICATE workers and the Mac. It does not cover MyJKKN\'s own helpers, which ask for an account at each run: those show only under "took its key", where an automatic key check counts too. "Used for" has the jobs of the JICATE workers only, without key checks.';
+  '"Now" covers each box\'s own setting, the JICATE workers and the Mac. It does not cover MyJKKN\'s own helpers, which ask for an account at each run: those show only under "took its key", where an automatic key check counts too. "Used for" has the jobs of the JICATE workers only, without key checks. A JICATE worker set to an account that is full can be running on another one for 30 minutes at a time, or for up to 6 hours when the account\'s key failed.';
 
 // ── the Mac ────────────────────────────────────────────────────────────────
 
@@ -127,13 +136,53 @@ export function macLines(mac: MacView): string[] {
 const jicateWorkers = (n: number) => count(n, 'JICATE worker');
 const accountWords = (label: string) => (label === OWN ? 'the own Windows sign-in' : label);
 
-/** A box on the account with none of its live workers set to it: what can be said about them. */
-function otherWorkers(b: BoxLine): string {
+const span = (iso: string, now: number) => ago(iso, now).replace(/ ago$/, '');
+
+/** The quiet workers of a box in at most two groups: those that may be in a job, and those quiet too long for that. */
+function quietGroups(b: BoxLine, now: number): { n: number; words: string }[] {
+  const quietFor = (w: { seenAt: string }) => now - Date.parse(w.seenAt);
+  const sorted = [...b.quietWorkers].sort((x, y) => quietFor(x) - quietFor(y));
+  const may = sorted.filter((w) => quietFor(w) < MAY_BE_IN_JOB_MS);
+  const long = sorted.filter((w) => quietFor(w) >= MAY_BE_IN_JOB_MS);
+  return [may, long]
+    .filter((g) => g.length)
+    .map((g) => {
+      const [first, last] = [span(g[0].seenAt, now), span(g[g.length - 1].seenAt, now)];
+      const time = first === last ? first : `${first} to ${last}`;
+      return { n: g.length, words: `not heard from for ${time}${g === may ? ', may be in a job' : ''}` };
+    });
+}
+
+/** The workers of a box that is on this account. `names` = the live ones set to it. */
+function workersOfBox(b: BoxLine, names: string[], now: number): string {
   if (!b.workers.length) return 'no JICATE workers';
+  const parts: string[] = [];
   const elsewhere = Object.keys(b.aliveWorkersOn).map(accountWords);
+  if (names.length) parts.push(jicateWorkers(names.length));
   // A worker changes account between jobs, so a job still running may be on this account.
-  if (elsewhere.length) return `JICATE workers set to ${elsewhere.join(' and ')} from their next job`;
-  return b.aliveWorkersUnknown.length ? 'account of its JICATE workers not known' : 'no JICATE worker running';
+  else if (elsewhere.length) parts.push(`JICATE workers set to ${elsewhere.join(' and ')} from their next job`);
+  else if (b.aliveWorkersUnknown.length) parts.push('account of its JICATE workers not known');
+  for (const g of quietGroups(b, now)) parts.push(`${parts.length ? `${g.n} more` : jicateWorkers(g.n)} ${g.words}`);
+  return parts.join('; ');
+}
+
+/**
+ * A box the Tower has told to change account, and that has not reported the
+ * change: it may be on either one. With an own Windows sign-in on either side
+ * it may be on any account at all.
+ */
+function movingFor(b: BoxLine, label: string): boolean {
+  if (b.helper === 'none' || b.on === undefined || b.target === undefined || b.target === b.on) return false;
+  return [b.on, b.target].some((l) => l === label || l === OWN);
+}
+
+function movingText(b: BoxLine, now: number): string {
+  const was =
+    b.helper === 'silent' && b.seenAt
+      ? `silent for ${span(b.seenAt, now)}, last on ${accountWords(b.on as string)}`
+      : `on ${accountWords(b.on as string)} at its last report`;
+  const workers = b.workers.length ? '; its JICATE workers change at their next job' : '';
+  return `${b.name} (${was}, switching to ${accountWords(b.target as string)}${workers})`;
 }
 
 /** Why a box not counted on an account may still be on it, or null when it is known to be on another one. */
@@ -141,7 +190,7 @@ function notKnown(b: BoxLine, now: number): string | null {
   if (b.helper === 'none') return `${b.name} (its box helper has never reported)`;
   if (b.helper === 'silent') {
     // Silent: it may have switched since, so this holds for every account, also the one it was last on.
-    const quiet = b.seenAt ? ` for ${ago(b.seenAt, now).replace(/ ago$/, '')}` : '';
+    const quiet = b.seenAt ? ` for ${span(b.seenAt, now)}` : '';
     const last = b.on === undefined ? '' : `, last on ${accountWords(b.on)}`;
     return `${b.name} (silent${quiet}${last})`;
   }
@@ -152,8 +201,9 @@ function notKnown(b: BoxLine, now: number): string | null {
 
 /**
  * The computers on one account right now: how many, and which. A box counts by
- * its helper's own report; a box not on the account counts when a live worker
- * of it is set to the account. A worker whose computer is not known is named,
+ * its helper's own report, unless the Tower has told it to change account since
+ * (then it is not known); a box not on the account counts when a live worker
+ * of it is set to the account. A quiet worker counts nowhere: it may be in a job. A worker whose computer is not known is named,
  * never counted as a computer.
  */
 export function usersNow(
@@ -173,12 +223,14 @@ export function usersNow(
   for (const b of failed.boxes ? [] : lines) {
     const names = b.aliveWorkersOn[label] ?? [];
     const where = b.host === UNKNOWN_HOST ? 'on a computer that gave no name' : `on ${b.name}`;
-    const whole = b.helper === 'alive' && b.on === label;
+    const moving = movingFor(b, label);
+    const whole = b.helper === 'alive' && b.on === label && !moving;
     if (b.host === UNKNOWN_HOST) {
       if (names.length) unknown.push(`${jicateWorkers(names.length)} ${where} (${names.join(', ')})`);
+    } else if (moving) {
+      unknown.push(movingText(b, now));
     } else if (whole) {
-      const workers = names.length ? jicateWorkers(names.length) : otherWorkers(b);
-      on.push(failed.workers ? b.name : `${b.name} (${workers})`);
+      on.push(failed.workers ? b.name : `${b.name} (${workersOfBox(b, names, now)})`);
     } else if (names.length) {
       const elsewhere = notKnown(b, now) === null ? `; the box itself is on ${b.on}` : '';
       on.push(`${b.name} (${jicateWorkers(names.length)} set to it: ${names.join(', ')}${elsewhere})`);
@@ -192,9 +244,11 @@ export function usersNow(
     }
     // Workers on the own Windows sign-in of a box that is itself on a named account (or of no known box).
     const own = b.aliveWorkersOn[OWN] ?? [];
-    if (own.length && (b.host === UNKNOWN_HOST || notKnown(b, now) === null)) {
+    if (own.length && !moving && (b.host === UNKNOWN_HOST || notKnown(b, now) === null)) {
       unknown.push(`${jicateWorkers(own.length)} ${where} (on the own Windows sign-in, which can be any account)`);
     }
+    // Said with the box itself when the box is on this account.
+    for (const g of whole ? [] : quietGroups(b, now)) unknown.push(`${jicateWorkers(g.n)} ${where} (${g.words})`);
   }
 
   const feeds = mac.kind === 'ok' ? mac.feeds : [];
@@ -372,6 +426,19 @@ export type AccountUsersRead = {
 
 let kept: { key: string; at: number; read: Promise<AccountUsersRead> } | null = null;
 
+/** A read, or what stands for a failed one when it takes too long: a read that hangs must not be kept and shared. */
+async function inTime<T>(read: Promise<T>, failed: () => T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<T>((done) => {
+    timer = setTimeout(() => done(failed()), READ_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([read, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** For tests. */
 export function forgetAccountUsers(): void {
   kept = null;
@@ -391,10 +458,12 @@ export async function readAccountUsers(
 ): Promise<AccountUsersRead> {
   const key = [...labels].sort().join(',');
   if (kept && kept.key === key && now - kept.at < KEEP_MS) return kept.read;
+  const none = <T>() => Promise.resolve(new Map<string, T>());
+  const allFailed = () => new Map(labels.map((label) => [label, { kind: 'failed' as const }]));
   const read = Promise.all([
-    readMacSignIn(admin),
-    labels.length ? readKeyTakers(admin, labels, now) : new Map<string, KeyTakers>(),
-    labels.length ? readUsedFor(admin, labels, now) : new Map<string, UsedFor>()
+    inTime<MacRead>(readMacSignIn(admin), () => ({ kind: 'failed' })),
+    inTime<Map<string, KeyTakers>>(labels.length ? readKeyTakers(admin, labels, now) : none(), allFailed),
+    inTime<Map<string, UsedFor>>(labels.length ? readUsedFor(admin, labels, now) : none(), allFailed)
   ]).then(([mac, keyTakers, usedFor]) => ({ mac, accounts, keyTakers, usedFor }));
   const mine = { key, at: now, read };
   kept = mine;

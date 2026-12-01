@@ -101,6 +101,14 @@ export type BoxLine = {
   aliveWorkersOn: Record<string, string[]>;
   /** Alive workers whose account now is not known here ("auto" decides at each job). */
   aliveWorkersUnknown: string[];
+  /**
+   * Workers not heard from within the alive window, with the last time. A
+   * worker is heard from only when it asks for a job, so one that is busy with
+   * a job goes quiet: quiet says nothing about whether it is running.
+   */
+  quietWorkers: { name: string; seenAt: string }[];
+  /** What the Tower gives everything on the box ('default' = own sign-in); undefined = no choice made for the box. */
+  target: string | undefined;
   /** When the box helper was last heard from; null = never. */
   seenAt: string | null;
   sentence: string;
@@ -157,10 +165,11 @@ export function boxLines(boxRows: BoxRow[], runners: CardRunner[], now: number, 
       const workerOn = rs.map((r) => target ?? (r.account == null ? OWN : r.account === 'auto' ? autoPick : r.account));
       const aliveWorkersOn: Record<string, string[]> = {};
       const aliveWorkersUnknown: string[] = [];
+      const quietWorkers: BoxLine['quietWorkers'] = [];
       rs.forEach((r, i) => {
         const mine = workerOn[i];
-        if (now - new Date(r.last_seen_at).getTime() >= WORKER_ALIVE_MS) return;
-        if (mine === undefined) aliveWorkersUnknown.push(r.name);
+        if (now - new Date(r.last_seen_at).getTime() >= WORKER_ALIVE_MS) quietWorkers.push({ name: r.name, seenAt: r.last_seen_at });
+        else if (mine === undefined) aliveWorkersUnknown.push(r.name);
         else aliveWorkersOn[mine] = [...(aliveWorkersOn[mine] ?? []), r.name];
       });
       const own = new Set(rs.map((r) => r.account ?? OWN));
@@ -208,6 +217,8 @@ export function boxLines(boxRows: BoxRow[], runners: CardRunner[], now: number, 
         on,
         aliveWorkersOn,
         aliveWorkersUnknown,
+        quietWorkers,
+        target,
         seenAt: row?.agent_seen_at ?? null,
         sentence
       };

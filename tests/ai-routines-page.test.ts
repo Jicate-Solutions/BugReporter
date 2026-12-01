@@ -178,6 +178,53 @@ describe('the accounts card on the AI Routines page', () => {
     expect(html).not.toContain('no JICATE workers)');
   });
 
+  it('workers that could not be read: no box row calls the box free of them either', async () => {
+    db.fail.add('ai_runners');
+    const html = await open();
+    expect(html).not.toContain('no JICATE workers on it');
+    expect(html.split('could not read its JICATE workers')).toHaveLength(3); // both boxes
+    db.fail.clear();
+    expect(await open()).toContain('no JICATE workers on it'); // Box 1, when they were read
+  });
+
+  it('workers busy in a job for over 2 minutes: not known, never "not running" and never "none seen"', async () => {
+    db.tables.ai_mac_signin = [];
+    for (const r of db.tables.ai_runners) r.last_seen_at = ago(6 * MIN);
+    const html = await open();
+    expect(now(html)).toEqual([
+      '2 computers now: Box 1 (no JICATE workers), Box 2 (2 JICATE workers not heard from for 6 min, may be in a job).',
+      'Not known now: 2 JICATE workers on Box 2 (not heard from for 6 min, may be in a job).'
+    ]);
+    expect(html).not.toMatch(/worker running|seen on it now/);
+    // one of the two asks for a job again
+    db.tables.ai_runners[0].last_seen_at = ago(5_000);
+    expect(now(await open())[0]).toContain('Box 2 (1 JICATE worker; 1 more not heard from for 6 min, may be in a job)');
+  });
+
+  it('a box in the middle of a switch: not known for both accounts, and neither is marked as in use', async () => {
+    db.tables.ai_mac_signin = [];
+    db.tables.ai_boxes = [box(B2, { account: 'aimech', chosen_label: 'aimech' })];
+    const html = await open();
+    const text = 'Not known now: Box 2 (on aiece at its last report, switching to aimech; its JICATE workers change at their next job).';
+    expect(now(html)).toEqual([text, text]);
+    expect(lines(html)).not.toContain('In use');
+  });
+
+  it('says that a worker may be on another account than the one it is set to', async () => {
+    expect(await open()).toContain(
+      "A JICATE worker set to an account that is full can be running on another one for 30 minutes at a time, or for up to 6 hours when the account's key failed."
+    );
+  });
+
+  it('a worker of no known computer does not mark the account as in use', async () => {
+    db.tables.ai_mac_signin = [];
+    db.tables.ai_boxes = [];
+    db.tables.ai_runners = [{ name: 'jicate-9', host: null, account: 'aiece', last_seen_at: ago(5_000), last_job_at: null, accounts_available: [] }];
+    const html = await open();
+    expect(now(html)[0]).toBe('Not known now: 1 JICATE worker on a computer that gave no name (jicate-9).');
+    expect(lines(html)).not.toContain('In use');
+  });
+
   it('accounts that could not be read: said, instead of "No accounts yet", and nothing is claimed about the Mac', async () => {
     db.fail.add('ai_accounts');
     const html = await open();
