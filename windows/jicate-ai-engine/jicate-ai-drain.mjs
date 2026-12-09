@@ -209,7 +209,7 @@ export class RunError extends Error {
   }
 }
 
-const RATE_LIMIT_RE = /rate.?limit|usage limit|too many requests|\b429\b|overloaded/i;
+const RATE_LIMIT_RE = /rate.?limit|usage limit|hit your [a-z0-9 -]{0,20}limit|reached your [a-z0-9 -]{0,20}limit|too many requests|\b429\b|overloaded/i;
 const AUTH_FAIL_RE = /failed to authenticate|oauth access token|invalid api key|not logged in|\b401\b/i;
 // Short reason for the log when an account is skipped: the error's first 160
 // chars with anything key-like removed (sk-ant-... and any 32+ char run of

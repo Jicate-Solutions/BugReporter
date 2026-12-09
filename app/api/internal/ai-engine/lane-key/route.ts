@@ -38,7 +38,9 @@
  *
  * Choice: chooseLaneAccount (lib/ai-engine/accounts.ts) — priority order under
  * 100% first, then accounts at 100% (used to their real limit), never one
- * refused in the last 30 min. Only accounts with a key stored in the Tower.
+ * refused in the last 30 min, never one carrying a limit mark (a worker or lane
+ * reported Claude's limit on it: lib/ai-engine/account-limit.ts) until the mark
+ * ends. Only accounts with a key stored in the Tower.
  * Every request — granted, refused, rate-limited — is a row in
  * ai_account_key_fetches (runner = the lane's name), shown on AI Routines.
  *
@@ -56,6 +58,7 @@ import { createAdminClient } from '@/lib/supabase/admin';
 import { checkEngineRunnerAuth, LANE_PREFIX } from '@/lib/ai-engine/runner-auth';
 import { openAccountKey } from '@/lib/ai-engine/account-keys';
 import { chooseLaneAccount, LANE_REFUSAL_MS, LANE_MAX_ACCOUNTS, LANE_CAP_WINDOW_MS } from '@/lib/ai-engine/accounts';
+import { markedUntil } from '@/lib/ai-engine/account-limit';
 
 export const dynamic = 'force-dynamic';
 
@@ -129,7 +132,7 @@ export async function GET(request: NextRequest) {
     admin.from('ai_account_secrets').select('label'),
     admin
       .from('ai_accounts')
-      .select('label, priority, five_hour_util, seven_day_util, five_hour_resets_at, seven_day_resets_at, updated_at'),
+      .select('label, priority, five_hour_util, seven_day_util, five_hour_resets_at, seven_day_resets_at, updated_at, reported_by'),
     admin
       .from('ai_account_key_fetches')
       .select('label, fetched_at')
@@ -187,7 +190,12 @@ export async function GET(request: NextRequest) {
     if (t > (refusedAt.get(r.label) ?? 0)) refusedAt.set(r.label, t);
   }
   const readings = (acc.data ?? []) as Parameters<typeof chooseLaneAccount>[0];
-  const choice = chooseLaneAccount(readings, labels, refused, refusedAt, now);
+  const limitedUntil = new Map<string, number>();
+  for (const r of readings as (Parameters<typeof markedUntil>[0] & { label: string })[]) {
+    const until = markedUntil(r, now);
+    if (until != null) limitedUntil.set(r.label, until);
+  }
+  const choice = chooseLaneAccount(readings, labels, refused, refusedAt, now, limitedUntil);
 
   // Per-token cap (W12, PR #93): at most LANE_MAX_ACCOUNTS distinct accounts
   // handed to one lane token per rolling hour. A new account past the cap →

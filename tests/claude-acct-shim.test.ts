@@ -1005,6 +1005,9 @@ describe('refusalOf (which failed runs count as the account refused)', async () 
     expect(failed('5-hour limit reached ∙ resets 3pm')).toBe('limit');
     expect(failed('API Error: 429 rate limit')).toBe('limit');
   });
+  it('matches the "reached your ... limit" wording (Box 1, 9 Dec 2026)', () => {
+    expect(failed("You've reached your Fable limit. Switch to another model, or manage usage credits…")).toBe('limit');
+  });
   it('a good answer that says "weekly limit" is never a refusal', () => {
     const ok = { code: 0, stderr: Buffer.alloc(0), stdout: Buffer.from(JSON.stringify({ type: 'result', is_error: false, result: 'You hit your weekly limit of coffee' })) };
     expect(refusalOf(ok)).toBe(null);

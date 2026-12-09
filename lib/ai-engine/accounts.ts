@@ -254,7 +254,7 @@ export const KEY_MEMORY_MS = 10 * 60_000;
 
 /** The same limit wording the MyJKKN lanes match (windows/jicate-ai-engine/claude-acct.mjs, LIMIT_RE). */
 const LIMIT_WORDS =
-  /rate.?limit|usage limit|hit your [a-z0-9 -]{0,20}limit|limit reached|(?:weekly|session|5-hour) limit\W{0,3}resets|too many requests|\b429\b/;
+  /rate.?limit|usage limit|hit your [a-z0-9 -]{0,20}limit|reached your [a-z0-9 -]{0,20}limit|limit reached|(?:weekly|session|5-hour) limit\W{0,3}resets|too many requests|\b429\b/;
 
 /**
  * The class of a failed check, from Claude's own wording. The text itself is
@@ -551,21 +551,27 @@ export type LaneChoice = { label: string } | { label: null; retryAfterSeconds: n
  *   2. not refused, at 100% — by priority. Director 2026-11-11: use each
  *      account up to its REAL limit, so a high reading is tried before giving up;
  *   3. otherwise nothing: retry once the earliest recent refusal expires.
+ * `limitedUntil` (2026-12-09): accounts carrying a limit mark
+ * (lib/ai-engine/account-limit.ts, markedUntil) and when it ends. A mark is a
+ * refusal Claude already gave, so such an account is left out like a recent
+ * refusal (not tried as a 100% account in step 2) until its mark ends.
  */
 export function chooseLaneAccount(
   readings: AccountReading[],
   labels: string[],
   refusedNow: string[],
   refusedRecently: Map<string, number>,
-  now: number
+  now: number,
+  limitedUntil: Map<string, number> = new Map()
 ): LaneChoice {
   const byLabel = new Map(readings.map((r) => [r.label, r]));
   const recent = (l: string) => {
     const at = refusedRecently.get(l);
     return at != null && now - at < LANE_REFUSAL_MS;
   };
+  const marked = (l: string) => (limitedUntil.get(l) ?? 0) > now;
   const info = labels
-    .filter((l) => l !== 'default' && !refusedNow.includes(l) && !recent(l))
+    .filter((l) => l !== 'default' && !refusedNow.includes(l) && !recent(l) && !marked(l))
     .map((l) => {
       const r = byLabel.get(l);
       const five = used(r?.five_hour_util ?? null, r?.five_hour_resets_at ?? null, now);
@@ -581,8 +587,8 @@ export function chooseLaneAccount(
     [...info].sort(order)[0];
   if (pick) return { label: pick.l };
   const expiries = labels
-    .filter((l) => l !== 'default' && recent(l))
-    .map((l) => (refusedRecently.get(l) as number) + LANE_REFUSAL_MS - now);
+    .filter((l) => l !== 'default' && (recent(l) || marked(l)))
+    .map((l) => Math.max(recent(l) ? (refusedRecently.get(l) as number) + LANE_REFUSAL_MS : 0, marked(l) ? (limitedUntil.get(l) as number) : 0) - now);
   const wait = expiries.length ? Math.min(...expiries) : LANE_REFUSAL_MS;
   return { label: null, retryAfterSeconds: Math.max(60, Math.ceil(wait / 1000)) };
 }

@@ -14,7 +14,9 @@ const db = vi.hoisted(() => ({
   history: [] as Row[],
   /** How the history table misbehaves: null = it works. */
   historyFails: null as null | 'missing' | 'down' | 'throws',
-  accountsFail: false
+  accountsFail: false,
+  /** The ai_accounts rows, so the guarded write (read, then update on the updated_at read) works. */
+  accounts: [] as Row[]
 }));
 
 vi.mock('@/lib/ai-engine/runner-auth', () => ({
@@ -34,25 +36,43 @@ vi.mock('@/lib/supabase/admin', () => ({
         if (db.historyFails === 'throws') throw new Error('connection lost');
         return db.historyFails === 'missing' ? { code: '42P01', message: 'no such table' } : { message: 'down' };
       };
+      const filters: ((r: Row) => boolean)[] = [];
+      let patch: Row | null = null;
       const b: Record<string, unknown> = {
         select: () => b,
-        eq: () => b,
+        eq: (c: string, v: unknown) => (filters.push((r) => r[c] === v), b),
+        is: (c: string, v: unknown) => (filters.push((r) => (r[c] ?? null) === v), b),
         order: () => b,
         limit: () => b,
-        update: (row: Row) => (db.writes.push({ table, op: 'update', row }), b),
+        update: (row: Row) => ((patch = row), b),
         upsert: async (row: Row) => {
-          if (table === 'ai_accounts' && db.accountsFail) return { error: { message: 'down' } };
           db.writes.push({ table, op: 'upsert', row });
           return { error: null };
         },
         insert: async (row: Row) => {
+          if (table === 'ai_accounts') {
+            if (db.accountsFail) return { error: { message: 'down' } };
+            db.writes.push({ table, op: 'insert', row });
+            db.accounts.push({ ...row });
+            return { error: null };
+          }
           const error = historyError();
           if (error) return { error };
           db.writes.push({ table, op: 'insert', row });
           db.history.push(row);
           return { error: null };
         },
-        maybeSingle: async () => ({ data: table === 'ai_jobs' ? { job_type: 'docs.summary' } : null, error: null }),
+        maybeSingle: async () => {
+          if (table === 'ai_jobs') return { data: { job_type: 'docs.summary' }, error: null };
+          if (table !== 'ai_accounts') return { data: null, error: null };
+          const hit = db.accounts.find((r) => filters.every((f) => f(r))) ?? null;
+          if (patch) {
+            if (db.accountsFail) return { data: null, error: { message: 'down' } };
+            db.writes.push({ table, op: 'update', row: patch });
+            if (hit) Object.assign(hit, patch);
+          }
+          return { data: hit ? { ...hit } : null, error: null };
+        },
         then: (res: (v: unknown) => unknown, rej?: (e: unknown) => unknown) =>
           new Promise((ok) => {
             const error = historyError();
@@ -85,6 +105,7 @@ beforeEach(() => {
   db.history = [];
   db.historyFails = null;
   db.accountsFail = false;
+  db.accounts = [];
 });
 
 describe('a worker reading sent with a finished job', () => {
@@ -95,7 +116,7 @@ describe('a worker reading sent with a finished job', () => {
 
     const [latest] = written('ai_accounts');
     const [kept] = written('ai_account_readings');
-    expect(latest.op).toBe('upsert');
+    expect(latest.op).toBe('insert'); // a first reading creates the row
     expect(kept.op).toBe('insert');
     expect(kept.row).toEqual({
       label: 'aiahs',
@@ -115,7 +136,8 @@ describe('a worker reading sent with a finished job', () => {
     await complete({ account: 'aiahs', limits: limits() });
     await complete({ account: 'aiahs', limits: limits() });
     expect(written('ai_account_readings')).toHaveLength(1);
-    expect(written('ai_accounts').filter((w) => w.op === 'upsert')).toHaveLength(2);
+    // the first creates the row, the second updates it (guarded on the updated_at it read)
+    expect(written('ai_accounts').map((w) => w.op)).toEqual(['insert', 'update']);
     await complete({ account: 'aiahs', limits: limits({ seven_day: 0.75 }) });
     expect(written('ai_account_readings').map((w) => w.row.seven_day_util)).toEqual([0.74, 0.75]);
   });
@@ -139,11 +161,12 @@ describe('a worker reading sent with a finished job', () => {
     try {
       for (const state of ['missing', 'down', 'throws'] as const) {
         db.writes = [];
+        db.accounts = [];
         db.historyFails = state;
         const res = await complete({ account: 'aiahs', limits: limits() });
         expect(res.status).toBe(200);
         expect(await res.json()).toEqual({ status: 'done' });
-        expect(written('ai_accounts').filter((w) => w.op === 'upsert')).toHaveLength(1);
+        expect(written('ai_accounts').filter((w) => w.op === 'insert')).toHaveLength(1);
         expect(written('ai_account_readings')).toEqual([]);
       }
     } finally {

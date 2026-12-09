@@ -74,7 +74,7 @@ const MAX_ATTEMPTS = 6;
 // The weekly / session / 5-hour words count only in a limit message ("hit your ... limit",
 // "... limit reached", "... limit · resets"), never alone: a run that failed for another
 // reason and merely mentions "weekly limit" must not roll to the next account (W12, #94).
-export const LIMIT_RE = /rate.?limit|usage limit|hit your [a-z0-9 -]{0,20}limit|limit reached|(?:weekly|session|5-hour) limit\W{0,3}resets|too many requests|\b429\b/i;
+export const LIMIT_RE = /rate.?limit|usage limit|hit your [a-z0-9 -]{0,20}limit|reached your [a-z0-9 -]{0,20}limit|limit reached|(?:weekly|session|5-hour) limit\W{0,3}resets|too many requests|\b429\b/i;
 export const AUTH_RE = /failed to authenticate|oauth access token|invalid api key|not logged in|\b401\b/i;
 // "Your organization has disabled Claude subscription access for Claude Code": the account
 // cannot run here at all, so it rolls like a bad key. The WHOLE phrase only (spaces may be

@@ -32,6 +32,10 @@
  * 422 the reading is older than 20 minutes, or from the future
  *
  * See lib/ai-engine/mac-usage.ts for what is written and why.
+ *
+ * A limit mark on the account (lib/ai-engine/account-limit.ts) is kept: a
+ * reading of the same window period cannot lower a window the mark holds full.
+ * The history still gets the reading exactly as the Mac gave it.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -45,6 +49,7 @@ import {
   macSubscriptionSchema
 } from '@/lib/ai-engine/mac-usage';
 import { recordReadingHistory } from '@/lib/ai-engine/account-pace';
+import { guardReading } from '@/lib/ai-engine/account-limit';
 
 export const dynamic = 'force-dynamic';
 
@@ -85,7 +90,7 @@ export async function POST(request: NextRequest) {
 
   const { data: current, error: readError } = await admin
     .from('ai_accounts')
-    .select('label, updated_at')
+    .select('label, updated_at, five_hour_util, seven_day_util, five_hour_resets_at, seven_day_resets_at, reported_by')
     .eq('label', label)
     .maybeSingle();
   if (readError) {
@@ -111,7 +116,8 @@ export async function POST(request: NextRequest) {
   }
 
   // Guarded on the value just read, so a probe reading that lands in between is never overwritten.
-  const base = admin.from('ai_accounts').update(row).eq('label', label);
+  const safe = guardReading(current as Parameters<typeof guardReading>[0], row, Date.now());
+  const base = admin.from('ai_accounts').update(safe).eq('label', label);
   const guarded = stored ? base.eq('updated_at', stored) : base.is('updated_at', null);
   const { data: updated, error: writeError } = await guarded.select('label').maybeSingle();
   if (writeError) {
