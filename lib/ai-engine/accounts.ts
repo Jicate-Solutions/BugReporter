@@ -3,7 +3,7 @@
  * the box agent route (per box, per minute), so both agree on one account.
  *
  * 'auto' = the lowest-priority-number account that still has allowance (both
- * windows under 95%, or already renewed); equal priority goes to the lowest
+ * windows under 100%, or already renewed); equal priority goes to the lowest
  * weekly usage; if none has allowance, the one that renews first.
  * "default" stands for the box's own sign-in.
  *
@@ -40,7 +40,13 @@ type AccountReading = {
   updated_at?: string | null;
 };
 
-const FULL = 0.95;
+/**
+ * An account counts as full only at 100% (Director 2026-12-08 23:13: "squeeze every
+ * token ... reaching 100% means you can stop using and move to the next"). Was 0.95.
+ * Readings lag up to PROBE_AFTER_MS, so a job may still meet a refusal near 100%;
+ * the worker then moves to the next account on its own (fallback).
+ */
+const FULL = 1;
 /** A reading older than this is "not heard from"; auto skips it while a fresh one fits. */
 export const FRESH_MS = 60 * 60_000;
 /** The watch cron checks a stored account again once its reading is this old. */
@@ -523,7 +529,7 @@ export async function resolveBoxAccount(
 
 /**
  * MyJKKN max lanes (lane-key route, 2026-11-11). The Tower does not see the
- * lanes' own usage, so an account can read under 95% here while Claude already
+ * lanes' own usage, so an account can read under 100% here while Claude already
  * refuses it. A lane reports each refusal (refused=<label>); the route logs it
  * and, for LANE_REFUSAL_MS, the account goes to the back of the line for every
  * lane.
@@ -540,9 +546,9 @@ export type LaneChoice = { label: string } | { label: null; retryAfterSeconds: n
  * Pure choice for a lane, kept apart from chooseAccount (which the job claim
  * and box agent use, unchanged). Among `labels` (accounts with a stored key;
  * never "default", which has no key to hand out):
- *   1. not refused in this request nor recently, under 95% — fresh reading
+ *   1. not refused in this request nor recently, under 100% — fresh reading
  *      first, then any reading, each by priority (then lowest weekly use);
- *   2. not refused, above 95% — by priority. Director 2026-11-11: use each
+ *   2. not refused, at 100% — by priority. Director 2026-11-11: use each
  *      account up to its REAL limit, so a high reading is tried before giving up;
  *   3. otherwise nothing: retry once the earliest recent refusal expires.
  */

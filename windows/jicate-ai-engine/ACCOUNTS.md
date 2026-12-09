@@ -27,7 +27,7 @@ Then, on the AI Routines page ("Claude accounts" card):
 - Give each account a priority number (1 = use first).
 - Switch a whole box with one choice: default, any label, or "auto (priority
   list)": workers use the lowest-numbered account that still has allowance
-  (both windows under 95%), move to the next when it runs out, and switch
+  (both windows under 100%), move to the next when it runs out, and switch
   back by themselves when an earlier account's 5-hour or weekly allowance
   renews. Accounts with no number come last; ties go to the least-used.
 - You get an email when any account passes 90% of either allowance.
@@ -399,7 +399,7 @@ How it behaves:
 - Each account is tried at most once per run; then the box's own sign-in once.
 - The Tower remembers a refusal for 30 minutes for every lane, so later jobs do
   not each spend a failed run on the same account. Order: priority list under
-  95% (fresh readings first), then accounts above 95% (used to the real limit).
+  100% (fresh readings first), then accounts at 100% (used to the real limit).
 - The key is put only in the child claude's environment: never on disk, never
   on a command line, never in the log.
 - A run that holds a key also has CLAUDE_CODE_DISABLE_FILE_MENTIONS=1 in its

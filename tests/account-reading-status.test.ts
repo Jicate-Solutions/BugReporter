@@ -27,12 +27,16 @@ describe('windowState', () => {
     expect(windowState(null, later(DAY), NOW)).toBe('none');
   });
 
-  it('exactly 95% with a future reset is full', () => {
-    expect(windowState(0.95, later(DAY), NOW)).toBe('full');
+  it('exactly 100% with a future reset is full', () => {
+    expect(windowState(1, later(DAY), NOW)).toBe('full');
   });
 
-  it('just under 95% is not full, even though it shows as 95%', () => {
-    expect(windowState(0.946, later(DAY), NOW)).toBe('used');
+  it('just under 100% is not full, even though it shows as 100%', () => {
+    expect(windowState(0.996, later(DAY), NOW)).toBe('used');
+  });
+
+  it('96% is not full: an account is used up to 100% (Director 9 Dec)', () => {
+    expect(windowState(0.96, later(DAY), NOW)).toBe('used');
   });
 
   it('a reset time equal to now counts as renewed', () => {
@@ -44,7 +48,7 @@ describe('windowState', () => {
   });
 
   it('a full reading with no reset time stays full', () => {
-    expect(windowState(0.97, null, NOW)).toBe('full');
+    expect(windowState(1, null, NOW)).toBe('full');
   });
 });
 
@@ -56,12 +60,12 @@ describe('readingStatus', () => {
   });
 
   it('weekly full while the 5-hour window renewed: full until the weekly reset', () => {
-    const r = acct('ainursing', 0.4, ago(3 * DAY), 0.96, later(DAY));
+    const r = acct('ainursing', 0.4, ago(3 * DAY), 1, later(DAY));
     expect(readingStatus(r, NOW)).toEqual({ kind: 'full-until', until: later(DAY) });
   });
 
   it('both windows full: full until the later reset', () => {
-    const r = acct('aiahs', 0.97, later(60 * 60_000), 0.95, later(2 * DAY));
+    const r = acct('aiahs', 1, later(60 * 60_000), 1, later(2 * DAY));
     expect(readingStatus(r, NOW)).toEqual({ kind: 'full-until', until: later(2 * DAY) });
   });
 
@@ -79,8 +83,8 @@ describe('readingStatus', () => {
 
   it('agrees with the watch cron: anything shown as "full until" is not checked', () => {
     const rs = [
-      acct('ainursing', 0.4, ago(3 * DAY), 0.96, later(DAY)),
-      acct('aiahs', 0.97, later(60 * 60_000), 0.95, later(2 * DAY)),
+      acct('ainursing', 0.4, ago(3 * DAY), 1, later(DAY)),
+      acct('aiahs', 1, later(60 * 60_000), 1, later(2 * DAY)),
       acct('aimech', 0.2, later(DAY), 0.5, later(3 * DAY))
     ];
     const probed = labelsToProbe(rs, rs.map((r) => r.label), NOW);

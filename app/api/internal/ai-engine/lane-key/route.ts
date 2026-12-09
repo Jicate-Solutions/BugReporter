@@ -37,7 +37,7 @@
  *                      written (fails CLOSED: no key leaves without its log row)
  *
  * Choice: chooseLaneAccount (lib/ai-engine/accounts.ts) — priority order under
- * 95% first, then accounts above 95% (used to their real limit), never one
+ * 100% first, then accounts at 100% (used to their real limit), never one
  * refused in the last 30 min. Only accounts with a key stored in the Tower.
  * Every request — granted, refused, rate-limited — is a row in
  * ai_account_key_fetches (runner = the lane's name), shown on AI Routines.
