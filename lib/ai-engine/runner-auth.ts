@@ -108,6 +108,9 @@ const WRONG_KIND: Record<RunnerKind, { code: string; message: string }> = {
 };
 
 /**
+ * opts.workerOrLane: true only on /account-limit (2026-12-09), where a JICATE
+ * worker OR a MyJKKN max lane reports that Claude refused an account for its
+ * limit. Mac usage and bug fixer tokens stay refused there.
  * opts.lane: true only on /lane-key. opts.usage: true only on /usage-reading.
  * opts.bugfix: true only on the bug fixer routes. Without any, only a worker
  * token passes, so a lane, Mac usage or bug fixer token can never claim,
@@ -116,7 +119,7 @@ const WRONG_KIND: Record<RunnerKind, { code: string; message: string }> = {
 export async function checkEngineRunnerAuth(
   request: Request,
   admin: SupabaseClient,
-  opts: { lane?: boolean; usage?: boolean; bugfix?: boolean } = {}
+  opts: { lane?: boolean; usage?: boolean; bugfix?: boolean; workerOrLane?: boolean } = {}
 ): Promise<RunnerAuth> {
   if (request.headers.get('x-api-key')) {
     return {
@@ -156,6 +159,10 @@ export async function checkEngineRunnerAuth(
   const runner = (data as { runner: string }).runner;
   const want: RunnerKind = opts.lane ? 'lane' : opts.usage ? 'usage' : opts.bugfix ? 'bugfix' : 'worker';
   const kind = kindOf(runner);
+  if (opts.workerOrLane && (kind === 'worker' || kind === 'lane')) return { ok: true, runner };
+  if (opts.workerOrLane) {
+    return { ok: false, response: fail('NOT_A_WORKER_OR_LANE_TOKEN', 'Only a worker or max-lane token may use this route.', 403) };
+  }
   if (kind !== want) {
     const why =
       want === 'worker' && kind === 'usage'

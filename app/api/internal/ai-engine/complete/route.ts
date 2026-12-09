@@ -6,7 +6,10 @@
  *   { job_id, answer, usage? }                 success
  *   { job_id, error, retry?, usage? }          failure (retry → back in the queue, max 3 tries)
  *   { ..., rate_limited: true }                the Max plan's limit was hit: re-queued without
- *                                              using up one of the job's 3 tries
+ *                                              using up one of the job's 3 tries, AND the
+ *                                              account in usage.account is marked full at
+ *                                              once (lib/ai-engine/account-limit.ts), so
+ *                                              "auto" moves to the next account
  *   usage = { model_id?, account?, limits?, input_tokens?, output_tokens?, duration_ms?,
  *             api_cost_usd?, cache_read_tokens?, cache_write_tokens? }
  *
@@ -27,6 +30,7 @@ import { readSpecForJob, shapeResult } from '@/lib/ai-engine/engine';
 import { PROBE_JOB_TYPE } from '@/lib/ai-engine/accounts';
 import { legacyUsageParams, usageParams, usageSchema } from '@/lib/ai-engine/usage';
 import { recordReadingHistory } from '@/lib/ai-engine/account-pace';
+import { guardReading, limitFromRun, limitMarkUpdate } from '@/lib/ai-engine/account-limit';
 
 export const dynamic = 'force-dynamic';
 
@@ -116,6 +120,10 @@ export async function POST(request: NextRequest) {
   if (body.usage?.account && body.usage.limits) {
     await recordAccountUsage(admin, body.usage.account, body.usage.limits, runner);
   }
+  // After the reading, so the run's own (still 99%) reading never undoes the mark.
+  if (!ok && body.rate_limited && body.usage?.account && body.usage.account !== 'default') {
+    await markLimitHit(admin, body.usage.account, limitFromRun(error, body.usage.limits, Date.now()), runner);
+  }
   if (outcome.status === 'done' && result?.safeguard === true) {
     await raiseSafetyAlert(admin, body.job_id);
   }
@@ -177,14 +185,54 @@ async function recordAccountUsage(
     reported_by: runner
   };
   const readAt = new Date().toISOString();
+  // A limit mark on the account is not undone by a reading of the same window
+  // period (e.g. still 99% while Claude refuses): guardReading keeps it.
+  const { data: current } = await admin
+    .from('ai_accounts')
+    .select('five_hour_util, seven_day_util, five_hour_resets_at, seven_day_resets_at, reported_by, updated_at')
+    .eq('label', label)
+    .maybeSingle();
+  const row = guardReading(
+    current as Parameters<typeof guardReading>[0],
+    { ...reading, updated_at: readAt } as typeof reading & { updated_at: string; reported_by: string | null },
+    Date.now()
+  );
   const { error } = await admin
     .from('ai_accounts')
-    .upsert({ ...reading, overage_enabled: l.overage_enabled ?? null, updated_at: readAt });
+    .upsert({ ...row, overage_enabled: l.overage_enabled ?? null });
   if (error) {
     console.error('[ai-engine/complete] account usage not stored:', error.message);
     return;
   }
   await recordReadingHistory(admin, { ...reading, read_at: readAt });
+}
+
+/**
+ * The run met Claude's limit on this account: mark it full at once
+ * (lib/ai-engine/account-limit.ts), so "auto" moves on within seconds instead
+ * of at the next usage reading. Only an account that exists is marked. Never
+ * fails the job: a lost mark is logged.
+ */
+async function markLimitHit(
+  admin: ReturnType<typeof createAdminClient>,
+  label: string,
+  report: ReturnType<typeof limitFromRun>,
+  runner: string
+) {
+  try {
+    const { data: current, error } = await admin
+      .from('ai_accounts')
+      .select('label, five_hour_util, seven_day_util, five_hour_resets_at, seven_day_resets_at, reported_by, updated_at')
+      .eq('label', label)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!current) return;
+    const mark = limitMarkUpdate(current as Parameters<typeof limitMarkUpdate>[0], report, runner, Date.now());
+    const { error: writeError } = await admin.from('ai_accounts').update(mark.update).eq('label', label);
+    if (writeError) throw new Error(writeError.message);
+  } catch (e) {
+    console.error('[ai-engine/complete] limit mark not written for', label, '-', e instanceof Error ? e.message : e);
+  }
 }
 
 /**

@@ -57,6 +57,7 @@ describe('classifyCheck', () => {
 
   it('tells a limit, a slow check and any other error apart from a bad key', () => {
     expect(classifyCheck(job('error', "claude error: You've hit your usage limit", 0)).kind).toBe('no-allowance');
+    expect(classifyCheck(job('error', "claude error: You've reached your Fable limit. Switch to another model", 0)).kind).toBe('no-allowance');
     expect(classifyCheck(job('error', 'claude timed out after 60s', 0)).kind).toBe('too-slow');
     expect(classifyCheck(job('error', 'claude returned empty output', 0)).kind).toBe('failed');
   });
