@@ -182,7 +182,7 @@ describe('GET /api/internal/ai-engine/lane-key', () => {
     expect((await (await get()).json()).label).toBe('ainursing');
   });
 
-  it('uses an account above 95% before giving up', async () => {
+  it('uses an account at 100% before giving up', async () => {
     handed(['aimech', 'ainursing']);
     const res = await get('?refused=aimech,ainursing');
     expect((await res.json()).label).toBe('aiahs');
@@ -454,7 +454,7 @@ describe('chooseLaneAccount', () => {
   });
   const readings = [r('a', 1, 0.5, 0.5), r('b', 2, 0.1, 0.1), r('c', 3, 0.97, 0.2)];
 
-  it('takes priority order among accounts under 95%', () => {
+  it('takes priority order among accounts under 100%', () => {
     expect(chooseLaneAccount(readings, ['a', 'b', 'c'], [], new Map(), now)).toEqual({ label: 'a' });
   });
 
@@ -470,7 +470,7 @@ describe('chooseLaneAccount', () => {
     expect(chooseLaneAccount(readings, ['a', 'b', 'c'], [], old, now)).toEqual({ label: 'a' });
   });
 
-  it('falls to an account above 95% when the rest were refused', () => {
+  it('falls to an account at 100% when the rest were refused', () => {
     expect(chooseLaneAccount(readings, ['a', 'b', 'c'], ['a', 'b'], new Map(), now)).toEqual({ label: 'c' });
   });
 
