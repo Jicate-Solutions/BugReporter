@@ -210,6 +210,10 @@ export class RunError extends Error {
 }
 
 const RATE_LIMIT_RE = /rate.?limit|usage limit|hit your [a-z0-9 -]{0,20}limit|reached your [a-z0-9 -]{0,20}limit|too many requests|\b429\b|overloaded/i;
+// Claude's words for a PLAN limit only (the Tower's own list, lib/ai-engine/account-limit.ts):
+// "overloaded", a bare 429 or "too many requests" is a hiccup, never reported.
+export const PLAN_LIMIT_RE = /usage limit|hit your [a-z0-9 -]{0,20}limit|reached your [a-z0-9 -]{0,20}limit|limit reached|(?:weekly|session|5-hour) limit\W{0,3}resets/i;
+export const LIMIT_REPORT_TIMEOUT_MS = 5_000;
 const AUTH_FAIL_RE = /failed to authenticate|oauth access token|invalid api key|not logged in|\b401\b/i;
 // Short reason for the log when an account is skipped: the error's first 160
 // chars with anything key-like removed (sk-ant-... and any 32+ char run of
@@ -221,6 +225,41 @@ function redactReason(msg) {
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 160);
+}
+
+/**
+ * The reset time in Claude's limit words, epoch SECONDS, only from the exact
+ * form "... limit reached|1763200000". Clock words ("resets 3pm") are not
+ * read: the Tower then uses the reset it already holds.
+ */
+export function limitResetEpoch(msg) {
+  const m = /limit reached\|(\d{10})\b/i.exec(String(msg ?? ''));
+  const s = m ? Number(m[1]) : NaN;
+  return Number.isFinite(s) && s * 1000 > Date.now() ? s : null;
+}
+
+/**
+ * Tell the Control Tower that Claude refused `label` for its PLAN limit, so
+ * "auto" moves every box off it at once (POST /api/internal/ai-engine/account-limit).
+ * Only plan-limit wording, never "default". Waits at most 5 s, never throws:
+ * a report that fails must not fail the job. Returns true when the Tower took it.
+ */
+export async function reportLimit(label, msg, { base = BASE, token = TOKEN, fetchImpl = fetch, timeoutMs = LIMIT_REPORT_TIMEOUT_MS } = {}) {
+  if (!base || !token || label === 'default' || !LABEL_RE.test(label) || !PLAN_LIMIT_RE.test(String(msg ?? ''))) return false;
+  const resets = limitResetEpoch(msg);
+  try {
+    const r = await fetchImpl(`${base}/api/internal/ai-engine/account-limit`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(resets ? { label, resets_at: resets } : { label }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!r.ok) logErr(`limit report for ${label} -> ${r.status}`);
+    return r.ok;
+  } catch (e) {
+    logErr(`limit report for ${label} not sent (${e?.name || 'error'})`);
+    return false;
+  }
 }
 
 /** Labels of the extra accounts on this box (file names only). */
@@ -638,7 +677,7 @@ function clearCooling(label) {
  * account when one hits its limit or its key fails. Order: chosen, the other
  * extra accounts, then the box's own sign-in. Returns { answer, usage, label }.
  */
-async function runWithAccounts(job, choice, blocks = [], { noDefault = false, strictTools = false } = {}) {
+export async function runWithAccounts(job, choice, blocks = [], { noDefault = false, strictTools = false } = {}) {
   const chosen = choice?.use && LABEL_RE.test(choice.use) ? choice.use : 'default';
   const all = [chosen, ...listAccounts(), ...centralLabels, 'default']
     .filter((l, i, a) => a.indexOf(l) === i)
@@ -684,6 +723,8 @@ async function runWithAccounts(job, choice, blocks = [], { noDefault = false, st
       if (!(e?.rateLimited || e?.authFailed)) throw e;
       cooling.set(label, Date.now() + (e.authFailed ? COOLDOWN_AUTH_MS : COOLDOWN_LIMIT_MS));
       if (e.authFailed) keyCache.delete(label); // fetch afresh next time: the key may have been replaced
+      // Before the job's complete, while this worker still runs the job (the Tower's rule).
+      else await reportLimit(label, e.message);
       logErr(`account ${label} ${e.authFailed ? 'key failed' : 'hit its limit'} (${redactReason(e.message)}); ${tryList.length > 1 ? 'trying the next account' : 'no other account to try'}`);
     }
   }

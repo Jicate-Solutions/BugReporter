@@ -26,6 +26,10 @@ let dir = '';
 let server: Server;
 let url = '';
 const asks: { refused: string | null; auth: string | null }[] = [];
+/** POSTs to /account-limit (kept apart from the lane-key asks). */
+const reports: { auth: string | null; body: Record<string, unknown> }[] = [];
+/** The status the fake /account-limit answers with; 0 = drop the connection (route down). */
+let limitStatus = 200;
 
 const FAKE_CLAUDE = `#!/usr/bin/env node
 const require = (await import('node:module')).createRequire(import.meta.url);
@@ -45,6 +49,14 @@ process.stdin.on('end', () => {
     if (process.env.FAKE_STDERR) process.stderr.write(process.env.FAKE_STDERR + '\\n');
     console.log(JSON.stringify({ type: 'assistant', text: 'the API said 429 rate limit earlier, then a tool broke' }));
     console.log(JSON.stringify({ type: 'result', is_error: true, subtype: 'error_max_turns', result: 'max turns reached' }));
+    process.exit(1);
+  }
+  if ((process.env.FAKE_429 || '').split(',').filter(Boolean).includes(who)) {
+    console.log(JSON.stringify({ type: 'result', is_error: true, result: 'API Error: 429 too many requests' }));
+    process.exit(1);
+  }
+  if ((process.env.FAKE_BAD_KEY || '').split(',').filter(Boolean).includes(who)) {
+    console.log(JSON.stringify({ type: 'result', is_error: true, result: 'Failed to authenticate. API Error: 401 Invalid bearer token' }));
     process.exit(1);
   }
   if ((process.env.FAKE_ORG_BLOCKED || '').split(',').filter(Boolean).includes(who)) {
@@ -100,6 +112,16 @@ beforeAll(async () => {
   chmodSync(join(dir, 'fake-claude.mjs'), 0o755);
   server = createServer((req, res) => {
     const u = new URL(req.url ?? '/', 'http://x');
+    if (u.pathname.endsWith('/account-limit')) {
+      let raw = '';
+      req.on('data', (c) => (raw += c));
+      req.on('end', () => {
+        reports.push({ auth: req.headers.authorization ?? null, body: JSON.parse(raw || '{}') });
+        if (limitStatus === 0) return void req.socket.destroy();
+        res.writeHead(limitStatus, { 'content-type': 'application/json' }).end('{}');
+      });
+      return;
+    }
     asks.push({ refused: u.searchParams.get('refused'), auth: req.headers.authorization ?? null });
     if (req.headers.authorization !== `Bearer ${LANE_TOKEN}`) {
       res.writeHead(401).end('{}');
@@ -128,6 +150,8 @@ afterAll(() => {
 
 beforeEach(() => {
   asks.length = 0;
+  reports.length = 0;
+  limitStatus = 200;
 });
 
 // The Box 1 fence (user settings off, dontAsk, read-only list); prompt on stdin.
@@ -185,6 +209,30 @@ describe('claude-acct.mjs', () => {
     expect(r.stderr).not.toContain('limit for aimech');
     expect(asks.map((a) => a.refused)).toEqual([null, 'aimech']);
   }, 20_000);
+
+  it('reports a plan limit to the Tower with the lane token, then rolls on', async () => {
+    const r = await runShim(ARGS, 'p', { FAKE_LIMITED: 'aimech' });
+    expect(lastResult(r.stdout).who).toBe('ainursing');
+    expect(reports).toEqual([{ auth: `Bearer ${LANE_TOKEN}`, body: { label: 'aimech' } }]);
+  }, 20_000);
+
+  it('does not report a bare 429 or a bad key (still rolls, as before)', async () => {
+    const r = await runShim(ARGS, 'p', { FAKE_429: 'aimech', FAKE_BAD_KEY: 'ainursing' });
+    expect(lastResult(r.stdout).who).toBe('aiahs');
+    expect(asks.map((a) => a.refused)).toEqual([null, 'aimech', 'aimech,ainursing']);
+    expect(reports).toEqual([]);
+  }, 20_000);
+
+  it('still finishes the run when the report route is down or refuses', async () => {
+    for (const status of [0, 503]) {
+      reports.length = 0;
+      limitStatus = status;
+      const r = await runShim(ARGS, 'p', { FAKE_LIMITED: 'aimech' });
+      expect(r.code).toBe(0);
+      expect(lastResult(r.stdout).who).toBe('ainursing');
+      expect(reports).toHaveLength(1);
+    }
+  }, 30_000);
 
   it('tries each account at most once, then the own sign-in once, then hands back the refusal', async () => {
     const r = await runShim(ARGS, 'p', { FAKE_LIMITED: 'aimech,ainursing,aiahs,own' });
@@ -1004,6 +1052,13 @@ describe('refusalOf (which failed runs count as the account refused)', async () 
     expect(failed("You've hit your weekly limit · resets Nov 19, 2:30pm (Asia/Kolkata)")).toBe('limit');
     expect(failed('5-hour limit reached ∙ resets 3pm')).toBe('limit');
     expect(failed('API Error: 429 rate limit')).toBe('limit');
+  });
+  it('failureText is null for a good run and holds the result line of a failed one', async () => {
+    const { failureText } = await import('../windows/jicate-ai-engine/claude-acct.mjs');
+    const ok = { code: 0, stderr: Buffer.alloc(0), stdout: Buffer.from(JSON.stringify({ type: 'result', is_error: false, result: 'fine' })) };
+    expect(failureText(ok)).toBe(null);
+    const bad = { code: 1, stderr: Buffer.alloc(0), stdout: Buffer.from(JSON.stringify({ type: 'result', is_error: true, result: "You've hit your limit" })) };
+    expect(failureText(bad)).toContain("You've hit your limit");
   });
   it('matches the "reached your ... limit" wording (Box 1, 9 Dec 2026)', () => {
     expect(failed("You've reached your Fable limit. Switch to another model, or manage usage credits…")).toBe('limit');

@@ -75,6 +75,11 @@ const MAX_ATTEMPTS = 6;
 // "... limit reached", "... limit · resets"), never alone: a run that failed for another
 // reason and merely mentions "weekly limit" must not roll to the next account (W12, #94).
 export const LIMIT_RE = /rate.?limit|usage limit|hit your [a-z0-9 -]{0,20}limit|reached your [a-z0-9 -]{0,20}limit|limit reached|(?:weekly|session|5-hour) limit\W{0,3}resets|too many requests|\b429\b/i;
+// Of those, Claude's words for a PLAN limit only (the Tower's own list,
+// lib/ai-engine/account-limit.ts). Only these are reported to the Tower's
+// account-limit route: a bare 429 or "too many requests" is a hiccup.
+export const PLAN_LIMIT_RE = /usage limit|hit your [a-z0-9 -]{0,20}limit|reached your [a-z0-9 -]{0,20}limit|limit reached|(?:weekly|session|5-hour) limit\W{0,3}resets/i;
+export const LIMIT_REPORT_TIMEOUT_MS = 5_000;
 export const AUTH_RE = /failed to authenticate|oauth access token|invalid api key|not logged in|\b401\b/i;
 // "Your organization has disabled Claude subscription access for Claude Code": the account
 // cannot run here at all, so it rolls like a bad key. The WHOLE phrase only (spaces may be
@@ -689,6 +694,16 @@ function runClaude(args, env, input) {
  * output only stderr and the final result line are read.
  */
 export function refusalOf(run) {
+  const text = failureText(run);
+  if (text === null) return null;
+  if (LIMIT_RE.test(text)) return 'limit';
+  if (AUTH_RE.test(text)) return 'auth';
+  if (ORG_BLOCK_RE.test(text)) return 'org';
+  return null;
+}
+
+/** The text refusalOf reads of a FAILED run (stderr and the final result line); null for a run that worked. */
+export function failureText(run) {
   const outText = run.stdout.toString('utf8');
   const lines = outText.split(/\r?\n/).filter((l) => l.trim() && !l.includes('"rate_limit_event"'));
   let isError = false;
@@ -703,11 +718,33 @@ export function refusalOf(run) {
   if (run.code === 0 && !isError) return null;
   // JSON output: only the final result line counts, never the transcript before
   // it (a run that failed for another reason may mention "429" anywhere).
-  const text = `${run.stderr.toString('utf8')}\n${parsedLast ? last : lines.join('\n')}`;
-  if (LIMIT_RE.test(text)) return 'limit';
-  if (AUTH_RE.test(text)) return 'auth';
-  if (ORG_BLOCK_RE.test(text)) return 'org';
-  return null;
+  return `${run.stderr.toString('utf8')}\n${parsedLast ? last : lines.join('\n')}`;
+}
+
+/**
+ * Tell the Tower that Claude refused `label` (an account it handed this lane)
+ * for its PLAN limit, so "auto" moves every box off it at once
+ * (POST /api/internal/ai-engine/account-limit, the lane token). Waits at most
+ * 5 s and never throws: a failed report must not fail the run. The reset is
+ * sent only in the exact form "... limit reached|<epoch seconds>".
+ */
+export async function reportLimit(cfg, label, text, fetchImpl = fetch) {
+  if (!cfg || !PLAN_LIMIT_RE.test(String(text ?? ''))) return false;
+  const m = /limit reached\|(\d{10})\b/i.exec(String(text));
+  const resets = m && Number(m[1]) * 1000 > Date.now() ? Number(m[1]) : null;
+  try {
+    const res = await fetchImpl(`${cfg.url.replace(/\/+$/, '')}/api/internal/ai-engine/account-limit`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${cfg.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(resets ? { label, resets_at: resets } : { label }),
+      signal: AbortSignal.timeout(LIMIT_REPORT_TIMEOUT_MS)
+    });
+    log(`limit report account=${label} status=${res.status}`);
+    return res.ok;
+  } catch (e) {
+    log(`limit report account=${label} not sent (${e?.name ?? 'error'})`);
+    return false;
+  }
 }
 
 let current = null;
@@ -830,6 +867,7 @@ async function main() {
     const why = refusalOf(last);
     log(`attempt=${attempt} account=${label} exit=${last.code}${why ? ` refused=${why}` : ''}`);
     if (!why || label === 'own-sign-in' || input === null) break;
+    if (why === 'limit') await reportLimit(cfg, label, failureText(last));
     refused.push(label);
   }
 
