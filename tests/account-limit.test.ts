@@ -23,7 +23,9 @@ type Row = Record<string, unknown>;
 const db = vi.hoisted(() => ({
   tables: {} as Record<string, Row[]>,
   rateAllowed: true,
-  completeStatus: 'queued'
+  completeStatus: 'queued',
+  /** Runs once, right after the next read of an ai_accounts row (to race a write in between). */
+  afterAccountRead: null as null | (() => Promise<void>)
 }));
 
 vi.mock('@/lib/ai-engine/account-keys', () => ({
@@ -79,6 +81,11 @@ vi.mock('@/lib/supabase/admin', () => ({
         },
         maybeSingle: async () => {
           const r = run();
+          if (table === 'ai_accounts' && !patch && db.afterAccountRead) {
+            const hook = db.afterAccountRead;
+            db.afterAccountRead = null;
+            await hook();
+          }
           return { data: r.data[0] ?? null, error: null };
         },
         then: (res: (v: unknown) => unknown, rej?: (e: unknown) => unknown) => Promise.resolve(run()).then(res, rej)
@@ -107,6 +114,7 @@ function seed() {
   const five = iso(now + 2 * H);
   db.rateAllowed = true;
   db.completeStatus = 'queued';
+  db.afterAccountRead = null;
   db.tables = {
     ai_runner_tokens: [
       { runner: 'jicate-3', token_sha256: sha(WORKER), revoked_at: null },
@@ -114,17 +122,20 @@ function seed() {
       { runner: 'maxlane-biometric', token_sha256: sha(LANE), revoked_at: null },
       { runner: 'macusage-omm', token_sha256: sha(USAGE), revoked_at: null }
     ],
-    ai_jobs: [{ id: JOB, claimed_by: 'jicate-3', status: 'running', claimed_at: iso(now - 60_000), attempts: 1, job_type: 'docs.summary' }],
+    ai_jobs: [{ id: JOB, claimed_by: 'jicate-3', status: 'running', claimed_at: iso(now - 60_000), attempts: 1, job_type: 'docs.summary', payload: {} }],
     ai_account_secrets: ['aimech', 'ainursing'].map((l) => ({ label: l, ciphertext: `sealed:${l}` })),
     ai_accounts: [
       // The Director's case: the reading still says 99% while Claude already refuses.
       { label: 'aimech', priority: 1, five_hour_util: 0.99, seven_day_util: 0.5, five_hour_resets_at: five, seven_day_resets_at: week, updated_at: iso(now - 5 * 60_000), reported_by: 'jicate-3' },
       { label: 'ainursing', priority: 2, five_hour_util: 0.1, seven_day_util: 0.2, five_hour_resets_at: five, seven_day_resets_at: week, updated_at: iso(now - 5 * 60_000), reported_by: 'jicate-3' },
+      { label: 'aiahs', priority: 3, five_hour_util: 0.1, seven_day_util: 0.1, five_hour_resets_at: five, seven_day_resets_at: week, updated_at: iso(now - 5 * 60_000), reported_by: 'jicate-3' },
       { label: 'default', priority: 50, five_hour_util: 0, seven_day_util: 0, five_hour_resets_at: five, seven_day_resets_at: week, updated_at: iso(now) }
     ],
-    ai_account_key_fetches: [],
+    // jicate-3's running job uses aimech (its box's choice) and was handed ainursing's key; never aiahs.
+    ai_account_key_fetches: [{ runner: 'jicate-3', label: 'ainursing', job_id: JOB, granted: true, reason: 'ok', fetched_at: iso(now - 30_000) }],
     ai_account_readings: [],
-    ai_runners: []
+    ai_runners: [{ name: 'jicate-3', account: 'auto', account_in_use: null, host: 'biometric' }],
+    ai_boxes: [{ host: 'Biometric', account: 'auto', chosen_label: 'aimech' }]
   };
 }
 
@@ -184,7 +195,15 @@ describe('POST /api/internal/ai-engine/account-limit', () => {
     expect(account('aimech').reported_by).toBe('limit:jicate-3');
   });
 
-  it('without a reset time or a high reading the mark holds 30 minutes, an estimate', async () => {
+  it('without a reset time, a lightly used account keeps its real stored 5-hour reset', async () => {
+    const stored = account('ainursing').five_hour_resets_at;
+    const body = await (await report({ label: 'ainursing' })).json();
+    expect(body).toMatchObject({ window: 'five_hour', estimated: false, until: stored });
+    expect(account('ainursing')).toMatchObject({ five_hour_util: 1, five_hour_resets_at: stored });
+  });
+
+  it('without any reset time, stored or given, the mark holds 30 minutes, an estimate', async () => {
+    account('ainursing').five_hour_resets_at = null;
     const before = Date.now();
     const body = await (await report({ label: 'ainursing' })).json();
     expect(body.estimated).toBe(true);
@@ -201,6 +220,29 @@ describe('POST /api/internal/ai-engine/account-limit', () => {
     expect(res.status).toBe(403);
     expect((await res.json()).error.code).toBe('NOT_A_WORKER_OR_LANE_TOKEN');
     expect(account('aimech').five_hour_util).toBe(0.99);
+  });
+
+  it('a worker cannot bench an account its running job does not use', async () => {
+    const res = await report({ label: 'aiahs' });
+    expect(res.status).toBe(403);
+    expect((await res.json()).error.code).toBe('NOT_IN_USE');
+    expect(account('aiahs').reported_by).toBe('jicate-3');
+  });
+
+  it('an 8-day reset on the 5-hour window is clamped to 5 h 15 min', async () => {
+    const before = Date.now();
+    const body = await (await report({ label: 'aimech', resets_at: Math.floor((before + 8 * 24 * H) / 1000), window: 'five_hour' })).json();
+    expect(body.window).toBe('five_hour');
+    const until = new Date(body.until).getTime();
+    expect(until).toBeLessThanOrEqual(Date.now() + 5 * H + 15 * 60_000);
+    expect(until).toBeGreaterThanOrEqual(before + 5 * H + 15 * 60_000);
+  });
+
+  it('a weekly reset is clamped to 1 hour past the stored weekly reset', async () => {
+    const storedWeek = new Date(account('aimech').seven_day_resets_at as string).getTime();
+    const body = await (await report({ label: 'aimech', resets_at: Math.floor((Date.now() + 6 * 24 * H) / 1000) })).json();
+    expect(body.window).toBe('seven_day');
+    expect(new Date(body.until).getTime()).toBe(storedWeek + H);
   });
 
   it('a worker with no running job cannot bench an account', async () => {
@@ -221,7 +263,9 @@ describe('POST /api/internal/ai-engine/account-limit', () => {
 
   it('never marks "default", refuses an unknown account, and rate limits', async () => {
     expect((await report({ label: 'default' })).status).toBe(400);
+    db.tables.ai_boxes[0].chosen_label = 'nosuch';
     expect((await report({ label: 'nosuch' })).status).toBe(404);
+    db.tables.ai_boxes[0].chosen_label = 'aimech';
     expect((await report({ label: 'Bad Label' })).status).toBe(400);
     db.rateAllowed = false;
     expect((await report({ label: 'aimech' })).status).toBe(429);
@@ -248,11 +292,38 @@ describe('rate_limited on /complete marks the account', () => {
     expect(db.tables.ai_account_readings.at(-1)).toMatchObject({ label: 'aimech', five_hour_util: 0.99 });
   });
 
-  it('"overloaded" with no plan wording gets only the short estimated hold', async () => {
-    await complete({ error: 'claude failed: overloaded', retry: true, rate_limited: true, usage: { account: 'aimech' } });
-    expect(account('aimech').reported_by).toBe('limit?:jicate-3');
-    const until = new Date(account('aimech').five_hour_resets_at as string).getTime();
-    expect(until - Date.now()).toBeLessThanOrEqual(LIMIT_HOLD_MS);
+  it('"overloaded", a bare 429 or "too many requests" never marks the account', async () => {
+    for (const error of ['claude failed: overloaded', 'API Error: 429', 'claude error: too many requests']) {
+      await complete({ error, retry: true, rate_limited: true, usage: { account: 'aimech' } });
+      expect(account('aimech')).toMatchObject({ five_hour_util: 0.99, reported_by: 'jicate-3' });
+    }
+    expect(await pickAuto(await admin(), LABELS)).toBe('aimech');
+  });
+
+  it('a plan limit with no reset in the run keeps the real stored reset', async () => {
+    const stored = account('ainursing').five_hour_resets_at;
+    await complete({ error: "claude error: You've reached your Fable limit.", retry: true, rate_limited: true, usage: { account: 'ainursing' } });
+    expect(account('ainursing')).toMatchObject({ five_hour_util: 1, five_hour_resets_at: stored, reported_by: 'limit:jicate-3' });
+  });
+
+  it('a mark written while a success is being stored is not lost', async () => {
+    const resets = Math.floor((Date.now() + 2 * H) / 1000);
+    db.completeStatus = 'done';
+    // The success reads the row, then a limit report lands, then the success writes.
+    db.afterAccountRead = async () => {
+      expect((await report({ label: 'aimech', resets_at: resets })).status).toBe(200);
+    };
+    await complete({ answer: 'ok', usage: { account: 'aimech', limits: { five_hour: 0.99, seven_day: 0.5, five_hour_resets_at: resets, seven_day_resets_at: resets + 86_400 } } });
+    expect(account('aimech')).toMatchObject({ five_hour_util: 1, reported_by: 'limit:jicate-3' });
+    expect(await pickAuto(await admin(), LABELS)).toBe('ainursing');
+    // the success's real reading still reached the history
+    expect(db.tables.ai_account_readings.at(-1)).toMatchObject({ label: 'aimech', five_hour_util: 0.99 });
+  });
+
+  it('a reading for an account with no row yet is inserted', async () => {
+    db.completeStatus = 'done';
+    await complete({ answer: 'ok', usage: { account: 'newacct', limits: { five_hour: 0.2, seven_day: 0.3 } } });
+    expect(account('newacct')).toMatchObject({ five_hour_util: 0.2, seven_day_util: 0.3, reported_by: 'jicate-3' });
   });
 
   it('never marks "default"', async () => {
@@ -357,14 +428,16 @@ describe('account-limit (pure)', () => {
     expect(markedUntil(marked, later)).toBe(null);
   });
 
-  it('a reset in the past or more than 8 days ahead is not believed', () => {
+  it('a reset in the past is not believed; one too far ahead is clamped to its window', () => {
     expect(limitMarkUpdate(base, { resetsAt: now - 1 }, 'w', now).estimated).toBe(true);
-    expect(limitMarkUpdate(base, { resetsAt: now + 9 * 24 * H }, 'w', now).estimated).toBe(true);
+    const far = limitMarkUpdate({ ...base, seven_day_resets_at: null }, { resetsAt: now + 30 * 24 * H }, 'w', now);
+    expect(far).toMatchObject({ window: 'seven_day', until: now + 7 * 24 * H, estimated: false });
+    expect(limitMarkUpdate(base, { resetsAt: now + 30 * 24 * H, window: 'five_hour' }, 'w', now).until).toBe(now + 5 * H + 15 * 60_000);
   });
 
-  it('a short estimate never cuts a longer full window short', () => {
+  it('a shorter report never cuts a longer full window short', () => {
     const weekFull = { ...base, seven_day_util: 1 };
-    const m = limitMarkUpdate(weekFull, { window: 'seven_day' }, 'w', now);
+    const m = limitMarkUpdate(weekFull, { resetsAt: now + H, window: 'seven_day' }, 'w', now);
     expect(m.until).toBe(now + 72 * H);
     expect(m.estimated).toBe(false);
   });

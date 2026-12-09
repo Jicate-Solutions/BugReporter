@@ -22,15 +22,20 @@
  * it is not a reading, and the pace on the card must stay honest.
  *
  * How long it holds:
- *   - a reset time the reporter gives (in the future, at most 8 days ahead)
- *     → until then: KNOWN. Only a reading of a LATER window period (its reset
+ *   - a reset time the reporter gives (in the future) → until then, clamped to
+ *     the window it can belong to (resetCap): KNOWN. Only a reading of a LATER window period (its reset
  *     time is after the mark's) frees it earlier; a reading of the same period
  *     that still says 99% cannot.
- *   - no reset time → LIMIT_HOLD_MS (30 minutes, the same as the box workers'
- *     own cool-down and the lanes' refusal memory): ESTIMATED. It fails short
- *     on purpose: "rate limited" also covers "overloaded" and a bare 429, which
- *     say nothing about the plan. A reading taken after the mark that clearly
- *     shows room (under LIMIT_CLEAR_BELOW) frees it earlier.
+ *   - no reset time → the stored reading's own reset (resetFromReading: a
+ *     window at 90% or more, else the 5-hour window), so a real reset time is
+ *     never overwritten by a guess.
+ *   - none stored either → LIMIT_HOLD_MS (30 minutes, the same as the box
+ *     workers' own cool-down and the lanes' refusal memory) on the 5-hour
+ *     window: ESTIMATED. A reading taken after the mark that clearly shows
+ *     room (under LIMIT_CLEAR_BELOW) frees it earlier.
+ * A run is marked only on Claude's plan-limit wording (isPlanLimit), never on
+ * "overloaded", a bare 429 or "too many requests": a server hiccup must not
+ * bench every account.
  *
  * "default" (each box's own sign-in, a different account on every box) is
  * never marked.
@@ -38,10 +43,12 @@
 
 /** Hold when no reset time is known: the drain's COOLDOWN_LIMIT_MS and accounts.ts LANE_REFUSAL_MS. */
 export const LIMIT_HOLD_MS = 30 * 60_000;
-/** Furthest ahead a reported reset may be (the weekly window plus slack, as for the Mac's readings). */
-export const LIMIT_RESET_MAX_AHEAD_MS = 8 * 24 * 60 * 60_000;
-/** A reset further ahead than the 5-hour window can only be the weekly one. */
-const FIVE_HOURS_MS = 5 * 60 * 60_000;
+/** Furthest ahead a 5-hour window's reset may be: 5 hours plus 15 minutes of slack. */
+export const FIVE_HOUR_CAP_MS = 5 * 60 * 60_000 + 15 * 60_000;
+/** Furthest ahead a weekly window's reset may be. */
+export const WEEK_CAP_MS = 7 * 24 * 60 * 60_000;
+/** A weekly reset may be at most this much after the weekly reset the stored reading already shows. */
+export const WEEK_STORED_SLACK_MS = 60 * 60_000;
 /**
  * A reading frees a KNOWN mark as "a new window period" only when its reset is
  * at least this much later than the mark's: a reset the box read from Claude's
@@ -101,18 +108,35 @@ export type LimitReport = {
 };
 
 /**
+ * The latest a reset of `window` can honestly be (review of #117: a leaked
+ * token must not bench a healthy account for days). Pure.
+ * - 5-hour window: now + 5 h 15 min.
+ * - weekly window: now + 7 days, and no later than the stored weekly reset
+ *   + 1 hour when the stored reading has one still ahead.
+ */
+export function resetCap(row: ReadingRow | null | undefined, window: LimitWindow, now: number): number {
+  if (window === 'five_hour') return now + FIVE_HOUR_CAP_MS;
+  const stored = ms(row?.seven_day_resets_at);
+  const cap = now + WEEK_CAP_MS;
+  return stored > now ? Math.min(cap, stored + WEEK_STORED_SLACK_MS) : cap;
+}
+
+/**
  * The update that writes a limit mark onto the account's row. Pure.
- * - A reset in the past or too far ahead is not believed: estimated hold.
- * - Window: the reporter's, else from the reset (more than 5 hours ahead can
- *   only be the weekly window), else the 5-hour window.
+ * - A reset in the past is not believed: estimated hold on the 5-hour window.
+ * - Window: the reporter's, else from the reset (more than 5 h 15 min ahead
+ *   can only be the weekly window), else the 5-hour window.
+ * - A reset beyond what its window allows is clamped to resetCap, not trusted.
  * - A window that already reads full until LATER keeps the later time, so a
  *   short estimate never cuts a known weekly mark short.
  */
 export function limitMarkUpdate(row: ReadingRow | null | undefined, report: LimitReport, runner: string, now: number) {
   const given = report.resetsAt;
-  const known = given != null && Number.isFinite(given) && given > now && given <= now + LIMIT_RESET_MAX_AHEAD_MS;
-  const window: LimitWindow = report.window ?? (known && (given as number) - now > FIVE_HOURS_MS ? 'seven_day' : 'five_hour');
-  let until = known ? (given as number) : now + LIMIT_HOLD_MS;
+  const known = given != null && Number.isFinite(given) && given > now;
+  const window: LimitWindow = known
+    ? report.window ?? ((given as number) - now > FIVE_HOUR_CAP_MS ? 'seven_day' : 'five_hour')
+    : 'five_hour';
+  let until = known ? Math.min(given as number, resetCap(row, window, now)) : now + LIMIT_HOLD_MS;
   const util = row?.[`${window}_util`];
   const stored = ms(row?.[`${window}_resets_at`]);
   const storedFull = util != null && Number(util) >= 1 && stored > until;
@@ -177,16 +201,23 @@ export function guardReading<T extends ReadingRow & { updated_at?: string | null
 }
 
 /**
- * For a reporter that names no reset time: the window the stored reading
- * already shows at 90% or more with a reset still ahead (the one that ends
- * FIRST when both do). Claude refused the account, so that window is the one
- * that ran out, and its real reset beats a 30-minute guess. Pure.
+ * For a limit with no reset time given: the reset the stored reading already
+ * holds, so a real reset time is never overwritten by a 30-minute guess. Pure.
+ * 1. a window the reading shows at 90% or more with a reset still ahead (the
+ *    one that ends FIRST when both do): Claude refused the account, so that
+ *    window is the one that ran out;
+ * 2. else the 5-hour window's reset, when still ahead (the window a guess
+ *    would be written to; the weekly one is never taken on a guess: it could
+ *    bench a lightly used account for days);
+ * 3. else nothing: the caller holds 30 minutes.
  */
 export function resetFromReading(row: ReadingRow | null | undefined, now: number): LimitReport {
   const pick = WINDOWS.map((w) => ({ w, util: row?.[`${w}_util`], reset: ms(row?.[`${w}_resets_at`]) }))
     .filter((c) => c.util != null && Number(c.util) >= 0.9 && c.reset > now)
     .sort((a, b) => a.reset - b.reset)[0];
-  return pick ? { resetsAt: pick.reset, window: pick.w } : { resetsAt: null };
+  if (pick) return { resetsAt: pick.reset, window: pick.w };
+  const five = ms(row?.five_hour_resets_at);
+  return five > now ? { resetsAt: five, window: 'five_hour' } : { resetsAt: null };
 }
 
 /**
@@ -196,6 +227,11 @@ export function resetFromReading(row: ReadingRow | null | undefined, now: number
  */
 const PLAN_LIMIT_RE =
   /usage limit|hit your [a-z0-9 -]{0,20}limit|reached your [a-z0-9 -]{0,20}limit|limit reached|(?:weekly|session|5-hour) limit\W{0,3}resets/i;
+
+/** True only for Claude's plan-limit wording; false for "overloaded", a bare 429 or "too many requests". */
+export function isPlanLimit(error: string | null | undefined): boolean {
+  return PLAN_LIMIT_RE.test(error ?? '');
+}
 
 type RunLimits = {
   five_hour?: number | null;

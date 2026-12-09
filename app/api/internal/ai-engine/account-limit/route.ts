@@ -9,7 +9,10 @@
  * MyJKKN max-lane token ("maxlane-*"); lib/ai-engine/runner-auth.ts. Mac usage
  * and bug fixer tokens get 403. Bounds, so a leaked token cannot bench
  * accounts it was never using:
- *   - a worker may report only while it is RUNNING a job (the account-key rule);
+ *   - a worker may report only while it is RUNNING a job (the account-key rule),
+ *     and only an account that job uses (accountsInUse): its account in use,
+ *     its own or its box's chosen account, a key the Tower handed it for this
+ *     job, or the account a check job is pinned to;
  *   - a lane may report only an account the Tower handed THIS lane in the last
  *     hour (the lane-key REFUSED_NOT_HANDED rule, PR #93);
  *   - 60 reports per token per 10 minutes, as lane-key's roll limit (fails CLOSED).
@@ -19,14 +22,16 @@
  *   label      the account, as stored in the Tower (never "default": that is a
  *              different sign-in on every box)
  *   resets_at  when Claude says the allowance comes back, epoch SECONDS, if
- *              known. Believed only in the future and at most 8 days ahead.
- *              Without one, the reset of a window the stored reading already
- *              shows at 90% or more is used; failing that, the mark holds 30 minutes.
- *   window     'five_hour' | 'seven_day', if known (else worked out from resets_at)
+ *              known. Believed only in the future, and clamped to what its
+ *              window allows (5-hour: 5 h 15 min; weekly: 7 days and at most
+ *              1 hour past the stored weekly reset). Without one, the stored
+ *              reading's own reset is used (resetFromReading); failing that,
+ *              the 5-hour window is held 30 minutes.
+ *   window     'five_hour' | 'seven_day', with resets_at (else worked out from it)
  *
  * 200 { status: 'marked', label, window, until (ISO), estimated }
  * 400 bad body, or label "default" · 401 / 403 token · 403 NO_RUNNING_JOB /
- * NOT_HANDED · 404 no such account · 429 RATE_LIMITED · 503 database
+ * NOT_IN_USE / NOT_HANDED · 404 no such account · 429 RATE_LIMITED · 503 database
  *
  * Every report is a row in ai_account_key_fetches (granted false, reason
  * 'limit reported'), shown on AI Routines.
@@ -38,7 +43,7 @@ import { z } from 'zod';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { checkEngineRunnerAuth, isLaneRunner } from '@/lib/ai-engine/runner-auth';
 import { limitMarkUpdate, resetFromReading } from '@/lib/ai-engine/account-limit';
-import { LANE_CAP_WINDOW_MS } from '@/lib/ai-engine/accounts';
+import { findHost, LANE_CAP_WINDOW_MS, PROBE_JOB_TYPE } from '@/lib/ai-engine/accounts';
 
 export const dynamic = 'force-dynamic';
 
@@ -106,15 +111,21 @@ export async function POST(request: NextRequest) {
   } else {
     const { data, error } = await admin
       .from('ai_jobs')
-      .select('id')
+      .select('id, job_type, payload')
       .eq('claimed_by', runner)
       .eq('status', 'running')
       .order('claimed_at', { ascending: false })
       .limit(1)
       .maybeSingle();
     if (error) return fail('JOBS_UNAVAILABLE', 'Could not read the jobs.', 503);
-    jobId = (data as { id: string } | null)?.id ?? null;
+    const job = data as { id: string; job_type: string | null; payload: { label?: unknown } | null } | null;
+    jobId = job?.id ?? null;
     if (!jobId) return fail('NO_RUNNING_JOB', 'A worker reports a limit only while running a job.', 403);
+    const inUse = await accountsInUse(admin, runner, jobId, job);
+    if (inUse === null) return fail('ACCOUNTS_UNAVAILABLE', 'Could not read the accounts in use.', 503);
+    if (!inUse.has(label)) {
+      return fail('NOT_IN_USE', "This account is not one this worker's running job uses.", 403);
+    }
   }
 
   const { data: current, error: readError } = await admin
@@ -126,13 +137,7 @@ export async function POST(request: NextRequest) {
   if (!current) return fail('NOT_FOUND', 'No Control Tower account with that label.', 404);
 
   const given = resets_at ? { resetsAt: resets_at * 1000, window: window ?? null } : null;
-  const fromReading = window ? null : resetFromReading(current, now);
-  const mark = limitMarkUpdate(
-    current,
-    given ?? (fromReading?.resetsAt ? fromReading : { resetsAt: null, window: window ?? null }),
-    runner,
-    now
-  );
+  const mark = limitMarkUpdate(current, given ?? resetFromReading(current, now), runner, now);
   const { error: writeError } = await admin.from('ai_accounts').update(mark.update).eq('label', label);
   if (writeError) {
     console.error('[ai-engine/account-limit] mark not written:', writeError.message);
@@ -147,4 +152,36 @@ export async function POST(request: NextRequest) {
     { status: 'marked', label, window: mark.window, until: new Date(mark.until).toISOString(), estimated: mark.estimated },
     { headers: NO_STORE }
   );
+}
+
+/**
+ * The accounts a worker's running job may be using, or null when they cannot
+ * be read (the route then fails closed). Bounds a leaked worker token to the
+ * accounts its own job uses (review of #117).
+ */
+async function accountsInUse(
+  admin: ReturnType<typeof createAdminClient>,
+  runner: string,
+  jobId: string,
+  job: { job_type: string | null; payload: { label?: unknown } | null } | null
+): Promise<Set<string> | null> {
+  const [runnerRow, boxes, fetched] = await Promise.all([
+    admin.from('ai_runners').select('account, account_in_use, host').eq('name', runner).maybeSingle(),
+    admin.from('ai_boxes').select('host, account, chosen_label').order('host').limit(50),
+    admin.from('ai_account_key_fetches').select('label').eq('runner', runner).eq('job_id', jobId).eq('granted', true).limit(20)
+  ]);
+  if (runnerRow.error || boxes.error || fetched.error) return null;
+  const r = runnerRow.data as { account: string | null; account_in_use: string | null; host: string | null } | null;
+  const box = r?.host
+    ? findHost((boxes.data ?? []) as { host: string; account: string | null; chosen_label: string | null }[], r.host)
+    : undefined;
+  const labels = [
+    r?.account,
+    r?.account_in_use,
+    box?.account,
+    box?.chosen_label,
+    ...((fetched.data ?? []) as { label: string }[]).map((f) => f.label),
+    job?.job_type === PROBE_JOB_TYPE && typeof job.payload?.label === 'string' ? job.payload.label : null
+  ];
+  return new Set(labels.filter((l): l is string => Boolean(l) && l !== 'auto' && l !== 'default'));
 }
