@@ -254,7 +254,13 @@ export async function reportLimit(label, msg, { base = BASE, token = TOKEN, fetc
       body: JSON.stringify(resets ? { label, resets_at: resets } : { label }),
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!r.ok) logErr(`limit report for ${label} -> ${r.status}`);
+    if (!r.ok) {
+      const code = (await r.json().catch(() => null))?.error?.code;
+      // A fallback account this job did not get from the Tower (a local key
+      // file, or a cached key): the Tower refuses it on purpose. Not an error.
+      if (r.status === 403 && code === 'NOT_IN_USE') log(`limit report for ${label}: not this job's account (403 NOT_IN_USE)`);
+      else logErr(`limit report for ${label} -> ${r.status}${code ? ` ${code}` : ''}`);
+    }
     return r.ok;
   } catch (e) {
     logErr(`limit report for ${label} not sent (${e?.name || 'error'})`);

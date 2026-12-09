@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterAll } from 'vitest';
+import { describe, it, expect, beforeEach, afterAll, vi } from 'vitest';
 import { createServer } from 'node:http';
 import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -130,6 +130,24 @@ describe('jicate-ai-drain: limit reports', () => {
     expect(out.label).toBe('aimech');
     expect(reports.map((r) => r.body.label)).toEqual(['b6']);
   }, 30_000);
+
+  it('a 403 NOT_IN_USE reply is a plain log line; other refusals stay errors', async () => {
+    const out = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const reply = (status: number, code: string) =>
+        (async () => new Response(JSON.stringify({ error: { code } }), { status })) as unknown as typeof fetch;
+      expect(await drain.reportLimit('aimech', "You've hit your limit", { base: url, token: TOKEN, fetchImpl: reply(403, 'NOT_IN_USE') })).toBe(false);
+      expect(out.mock.calls.flat().join(' ')).toContain('403 NOT_IN_USE');
+      expect(err).not.toHaveBeenCalled();
+      await drain.reportLimit('aimech', "You've hit your limit", { base: url, token: TOKEN, fetchImpl: reply(403, 'NO_RUNNING_JOB') });
+      await drain.reportLimit('aimech', "You've hit your limit", { base: url, token: TOKEN, fetchImpl: reply(503, 'WRITE_FAILED') });
+      expect(err.mock.calls.flat().join(' ')).toMatch(/403 NO_RUNNING_JOB[\s\S]*503 WRITE_FAILED/);
+    } finally {
+      out.mockRestore();
+      err.mockRestore();
+    }
+  });
 
   it('reportLimit never reports "default" and gives up after its timeout', async () => {
     expect(await drain.reportLimit('default', "You've hit your limit")).toBe(false);
