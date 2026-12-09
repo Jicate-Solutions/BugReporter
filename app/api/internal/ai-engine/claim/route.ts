@@ -18,7 +18,7 @@
  *
  * account 'auto': the Tower picks, among the worker's labels plus "default",
  * the highest-priority account that still has allowance (both windows under
- * 95%, or already renewed); equal priority goes to the lowest weekly usage. So
+ * 100%, or already renewed); equal priority goes to the lowest weekly usage. So
  * workers drain accounts in priority order and switch back when one renews.
  * If none has allowance, the one that renews first.
  *

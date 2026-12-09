@@ -147,7 +147,7 @@ beforeEach(() => {
         label: 'ainursing',
         priority: 2,
         five_hour_util: 0.3,
-        seven_day_util: 0.96,
+        seven_day_util: 1,
         five_hour_resets_at: FH_RESET,
         seven_day_resets_at: new Date(Date.now() + 24 * 60 * 60_000).toISOString(),
         overage_enabled: false,
@@ -248,7 +248,7 @@ describe('what it writes', () => {
     const res = await POST(req(reading()));
     expect(await res.json()).toEqual({ status: 'kept_newer' });
     expect(db.writes).toEqual([]);
-    expect(account('ainursing').seven_day_util).toBe(0.96);
+    expect(account('ainursing').seven_day_util).toBe(1);
   });
 
   it('re-sending the same reading changes nothing', async () => {
@@ -385,7 +385,7 @@ describe('a Mac reading stops the paid probe', () => {
   it('a full account with a fresh Mac reading is not probed; without one it is not probed either, but stays stale', async () => {
     const now = Date.now();
     const labels = ['default', 'ainursing', 'aimech'];
-    // Before: ainursing read 2 h ago at 96% → skipped as full, so its number never refreshes.
+    // Before: ainursing read 2 h ago at 100% → skipped as full, so its number never refreshes.
     expect(labelsToProbe(db.tables.ai_accounts as never, labels, now)).toEqual(['aimech']);
     await POST(req(reading()));
     await POST(req(reading({ label: 'aimech', seven_day_util: 0.85 })));
@@ -577,7 +577,7 @@ describe('subscription details from the Mac (22 Nov 2026)', () => {
     expect(await res.json()).toEqual({ status: 'kept_newer' });
     expect(account('ainursing').plan_name).toBe('Max 20x');
     // The usage reading and its time are untouched.
-    expect(account('ainursing').seven_day_util).toBe(0.96);
+    expect(account('ainursing').seven_day_util).toBe(1);
     expect(db.writes.every((w) => !('updated_at' in w.row))).toBe(true);
   });
 

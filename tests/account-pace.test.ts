@@ -145,8 +145,8 @@ describe('dayAgoLine', () => {
 
 describe('forecast: when it is full, against when it resets', () => {
   it('full before the reset, at the 24-hour pace', () => {
-    // 24 points in 24 h 20 min: 21 more to reach 95%, about 21 hours on. Sunday 22 Nov, about 8:40 am in India.
-    const points = thisWeek([row(24 * HOUR + 30 * MIN, 0.5), row(12 * HOUR, 0.62), row(10 * MIN, 0.74)], NOW);
+    // 24 points in 24 h 20 min: 21 more to reach 100%, about 21 hours on. Sunday 22 Nov, about 8:40 am in India.
+    const points = thisWeek([row(24 * HOUR + 30 * MIN, 0.55), row(12 * HOUR, 0.67), row(10 * MIN, 0.79)], NOW);
     expect(forecast(points, RESET, NOW)).toBe(
       'At this pace it is full by Sun 22 Nov, 9 am, about 3 days before it resets. ' +
         "Pace: about 1% of the week's allowance each hour, from the last 24 hours."
@@ -154,8 +154,8 @@ describe('forecast: when it is full, against when it resets', () => {
   });
 
   it('falls back to the 3-hour pace when there is under 24 hours of history, and says which', () => {
-    // 3 points in the 3 hours up to 10 minutes ago (11:20 am): 23 more to reach 95%, 23 hours on, 10:20 am.
-    const points = thisWeek([row(3 * HOUR + 10 * MIN, 0.69), row(HOUR, 0.71), row(10 * MIN, 0.72)], NOW);
+    // 3 points in the 3 hours up to 10 minutes ago (11:20 am): 23 more to reach 100%, 23 hours on, 10:20 am.
+    const points = thisWeek([row(3 * HOUR + 10 * MIN, 0.74), row(HOUR, 0.76), row(10 * MIN, 0.77)], NOW);
     expect(forecast(points, RESET, NOW)).toBe(
       'At this pace it is full by Sun 22 Nov, 10 am, about 3 days before it resets. ' +
         "Pace: about 1% of the week's allowance each hour, from the last 3 hours."
@@ -163,7 +163,7 @@ describe('forecast: when it is full, against when it resets', () => {
   });
 
   it('says "the last 2 hours" when the readings go back only that far', () => {
-    const points = thisWeek([row(2 * HOUR + 5 * MIN, 0.7), row(5 * MIN, 0.72)], NOW);
+    const points = thisWeek([row(2 * HOUR + 5 * MIN, 0.75), row(5 * MIN, 0.77)], NOW);
     expect(forecast(points, RESET, NOW)).toBe(
       'At this pace it is full by Sun 22 Nov, 10 am, about 3 days before it resets. ' +
         "Pace: about 1% of the week's allowance each hour, from the last 2 hours."
@@ -198,17 +198,17 @@ describe('forecast: when it is full, against when it resets', () => {
   });
 
   it('never names a time that has passed: "within the hour"', () => {
-    // 94% read 50 minutes ago at 1 point an hour: full 10 minutes from now. Before: "full by Sat 21 Nov, 11 am"
+    // 99% read 50 minutes ago at 1 point an hour: full 10 minutes from now. Before: "full by Sat 21 Nov, 11 am"
     // on a clock that already read 11:30.
-    const soon = thisWeek([row(3 * HOUR + 50 * MIN, 0.91), row(50 * MIN, 0.94)], NOW);
+    const soon = thisWeek([row(3 * HOUR + 50 * MIN, 0.96), row(50 * MIN, 0.99)], NOW);
     expect(forecast(soon, RESET, NOW)).toBe(
       `${FULL_WITHIN_THE_HOUR} Pace: about 1% of the week's allowance each hour, from the last 3 hours.`
     );
     // Worked out as already past (the reading is 50 minutes old): the same words.
-    const past = thisWeek([row(3 * HOUR + 50 * MIN, 0.88), row(50 * MIN, 0.945)], NOW);
+    const past = thisWeek([row(3 * HOUR + 50 * MIN, 0.93), row(50 * MIN, 0.995)], NOW);
     expect(forecast(past, RESET, NOW)).toContain(FULL_WITHIN_THE_HOUR);
     // An hour or more away is a time on the clock again.
-    const later = thisWeek([row(3 * HOUR + 10 * MIN, 0.9), row(10 * MIN, 0.93)], NOW);
+    const later = thisWeek([row(3 * HOUR + 10 * MIN, 0.95), row(10 * MIN, 0.98)], NOW);
     expect(forecast(later, RESET, NOW)).toContain('full by Sat 21 Nov, 1 pm');
     // The week resets first: that is what the line says.
     const resetsIn5 = new Date(NOW + 5 * MIN).toISOString();
@@ -237,7 +237,7 @@ describe('forecast: when it is full, against when it resets', () => {
   it('counts hours, not days, when it fills up close to the reset', () => {
     // Resets Sunday 22 Nov, 2:30 pm in India; full by about 10 am: four and a half hours before, written as about 5.
     const points = thisWeek(
-      [row(3 * HOUR + 10 * MIN, 0.69, '2026-11-22T09:00:00Z'), row(10 * MIN, 0.72, '2026-11-22T09:00:00Z')],
+      [row(3 * HOUR + 10 * MIN, 0.74, '2026-11-22T09:00:00Z'), row(10 * MIN, 0.77, '2026-11-22T09:00:00Z')],
       NOW
     );
     expect(forecast(points, '2026-11-22T09:00:00Z', NOW)).toContain('full by Sun 22 Nov, 10 am, about 5 hours before it resets.');
@@ -246,9 +246,9 @@ describe('forecast: when it is full, against when it resets', () => {
 
 describe('paceLines: what the card shows under the bars', () => {
   it('one line for the last 24 hours and one for the forecast', () => {
-    const lines = paceLines(account(0.74), [row(24 * HOUR + 30 * MIN, 0.5), row(12 * HOUR, 0.62)], NOW);
+    const lines = paceLines(account(0.79), [row(24 * HOUR + 30 * MIN, 0.55), row(12 * HOUR, 0.67)], NOW);
     expect(lines).toEqual([
-      'Week: 50% a day ago, 74% now.',
+      'Week: 55% a day ago, 79% now.',
       "At this pace it is full by Sun 22 Nov, 9 am, about 3 days before it resets. Pace: about 1% of the week's allowance each hour, from the last 24 hours."
     ]);
   });
@@ -277,9 +277,9 @@ describe('paceLines: what the card shows under the bars', () => {
 
   it('shows nothing at all for a full account, whichever window is full', () => {
     const history = [row(24 * HOUR + 30 * MIN, 0.5), row(12 * HOUR, 0.62)];
-    expect(paceLines(account(0.96), history, NOW)).toEqual([]);
     expect(paceLines(account(1), history, NOW)).toEqual([]);
-    const fiveHourFull = account(0.74, 10 * MIN, { five_hour_util: 0.97, five_hour_resets_at: new Date(NOW + HOUR).toISOString() });
+    expect(paceLines(account(1), history, NOW)).toEqual([]);
+    const fiveHourFull = account(0.74, 10 * MIN, { five_hour_util: 1, five_hour_resets_at: new Date(NOW + HOUR).toISOString() });
     expect(paceLines(fiveHourFull, history, NOW)).toEqual([]);
   });
 
@@ -367,7 +367,7 @@ describe('the readings disagree: a big fall with no weekly reset', () => {
   });
 
   it('a full account still shows nothing', () => {
-    expect(paceLines(account(0.96), [row(2 * HOUR, 0.99), row(HOUR, 0.5)], NOW)).toEqual([]);
+    expect(paceLines(account(1), [row(2 * HOUR, 0.99), row(HOUR, 0.5)], NOW)).toEqual([]);
   });
 
   it('the sentence names no user', () => {
