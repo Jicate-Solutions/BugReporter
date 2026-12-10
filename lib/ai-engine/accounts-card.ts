@@ -32,6 +32,9 @@ const WORKER_ALIVE_MS = 120_000;
 /** The page keeps refreshing itself this long after a key was saved, while its check has no result yet. */
 export const KEY_SETTLE_MS = 20 * 60_000;
 
+/** Stands in for the computer name of a worker that gave none. */
+export const UNKNOWN_HOST = 'unknown box';
+
 /** What the Director calls each Windows computer. Any other computer shows under its own name. */
 const BOX_NAMES: Record<string, string> = {
   biometric: 'Box 1',
@@ -96,6 +99,19 @@ export type BoxLine = {
   on: string | undefined;
   /** Names of the alive workers, by the account the Tower gives them now ('default' = own sign-in). */
   aliveWorkersOn: Record<string, string[]>;
+  /** Alive workers whose account now is not known here ("auto" decides at each job). */
+  aliveWorkersUnknown: string[];
+  /**
+   * Workers not heard from within the alive window, with the last time. A
+   * worker is heard from only when it asks for a job, so one that is busy with
+   * a job goes quiet: quiet says nothing about whether it is running. `set` =
+   * the account the Tower gives it, as in aliveWorkersOn; undefined = not known.
+   */
+  quietWorkers: { name: string; seenAt: string; set: string | undefined }[];
+  /** What the Tower gives everything on the box ('default' = own sign-in); undefined = no choice made for the box. */
+  target: string | undefined;
+  /** When the box helper was last heard from; null = never. */
+  seenAt: string | null;
   sentence: string;
 };
 
@@ -133,7 +149,7 @@ export function boxLines(boxRows: BoxRow[], runners: CardRunner[], now: number, 
   const byHost = new Map<string, { host: string; row?: BoxRow; runners: CardRunner[] }>();
   for (const row of boxRows) byHost.set(row.host.toLowerCase(), { host: row.host, row, runners: [] });
   for (const r of runners) {
-    const host = r.host ?? 'unknown box';
+    const host = r.host ?? UNKNOWN_HOST;
     const entry = byHost.get(host.toLowerCase()) ?? { host, runners: [] };
     entry.runners.push(r);
     byHost.set(host.toLowerCase(), entry);
@@ -149,11 +165,13 @@ export function boxLines(boxRows: BoxRow[], runners: CardRunner[], now: number, 
       // Each worker's account now; undefined when "auto" decides at each job and the pick is not known here.
       const workerOn = rs.map((r) => target ?? (r.account == null ? OWN : r.account === 'auto' ? autoPick : r.account));
       const aliveWorkersOn: Record<string, string[]> = {};
+      const aliveWorkersUnknown: string[] = [];
+      const quietWorkers: BoxLine['quietWorkers'] = [];
       rs.forEach((r, i) => {
         const mine = workerOn[i];
-        if (mine !== undefined && now - new Date(r.last_seen_at).getTime() < WORKER_ALIVE_MS) {
-          aliveWorkersOn[mine] = [...(aliveWorkersOn[mine] ?? []), r.name];
-        }
+        if (now - new Date(r.last_seen_at).getTime() >= WORKER_ALIVE_MS) quietWorkers.push({ name: r.name, seenAt: r.last_seen_at, set: mine });
+        else if (mine === undefined) aliveWorkersUnknown.push(r.name);
+        else aliveWorkersOn[mine] = [...(aliveWorkersOn[mine] ?? []), r.name];
       });
       const own = new Set(rs.map((r) => r.account ?? OWN));
       const setting = row?.account ?? (own.size === 1 ? [...own][0] : null);
@@ -199,6 +217,10 @@ export function boxLines(boxRows: BoxRow[], runners: CardRunner[], now: number, 
         helper,
         on,
         aliveWorkersOn,
+        aliveWorkersUnknown,
+        quietWorkers,
+        target,
+        seenAt: row?.agent_seen_at ?? null,
         sentence
       };
     })
