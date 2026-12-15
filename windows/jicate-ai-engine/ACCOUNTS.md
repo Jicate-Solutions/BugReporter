@@ -138,9 +138,9 @@ Install (after the PR is merged and live; only on the Director's yes):
      localhost, 127.0.0.1, 0.0.0.0, [::1], 169.254.169.254,
      metadata.google.internal, *.local, *.lan, *.internal, *.home.arpa,
      *.localhost, 127.*.*.*, 10.*.*.*, 192.168.*.*, 169.254.*.*, 172.16.*.*
-     up to 172.31.*.* (16 rules), [::], claude.ai and
-     *.claudeusercontent.com (43 rules in all). A prompt argument, "--", any other option or any other tool
-     beside the web ones: NO key, logged "fence: no Tower key (web-only run:
+     up to 172.31.*.* (16 rules), [::], [::ffff:*:*], claude.ai and
+     *.claudeusercontent.com (44 rules in all). A prompt argument, "--", any
+     other option or any other tool beside the web ones: NO key, logged "fence: no Tower key (web-only run:
      ...)" or one of the older reasons.
        What is left: such a run reads outside pages while claude holds a key.
        The model is not shown the key and has no tool that reads it, but a
@@ -155,11 +155,13 @@ Install (after the PR is merged and live; only on the Director's yes):
        STILL REACHABLE: a public NAME that points at a private address. With
        every rule in place claude still tried to connect to 127.0.0.1 through
        such a name. Only a Windows firewall rule on the box closes that.
-       IPv6 ranges (fc00::/7, fe80::/10, IPv4-mapped): no rule for a range
-       worked, so none is required. claude itself refused every IPv6 address
+       IPv6 private ranges fc00::/7 and fe80::/10: one "*" stands for one part
+       between colons and "::" must be written where it falls, so they would
+       need a rule for each way of writing them (about 130). Not required.
+       IPv4-mapped addresses need one rule, [::ffff:*:*]. claude itself refused every IPv6 address
        tried ("hostnames without a dot"); that is claude's choice, not ours,
        and a later version could change it.
-       research-drain as it was live on 15 Dec 2026 lacks 23 of these rules: its
+       research-drain as it was live on 15 Dec 2026 lacks 24 of these rules: its
        stage A gets no key until its next version is installed (its no-tools
        stage B does). Its time limit also throws away output the shim is still
        holding, so a stage A stopped at 25 minutes loses its partial notes.

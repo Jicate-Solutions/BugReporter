@@ -137,7 +137,7 @@ const ARGS = ['-p', '--model', 'sonnet', '--append-system-prompt', 'a "quoted" a
 // research-drain.mjs as its next version builds its two claude calls (the live one of 15 Dec 2026 plus the private-range and claude.ai denies).
 const FS_DENY = ['Read(//c/Users/**)', 'Read(C:/Users/**)', 'Read(//c/jicate-ai/**)', 'Read(C:/jicate-ai/**)', 'Read(~/**)'];
 const LOCAL_HOSTS = ['localhost', '127.0.0.1', '0.0.0.0', '[::1]', '169.254.169.254', 'metadata.google.internal', '*.local', '*.lan', '*.internal', '*.home.arpa', '*.localhost',
-  '127.*.*.*', '10.*.*.*', '192.168.*.*', '169.254.*.*', ...Array.from({ length: 16 }, (_, i) => `172.${16 + i}.*.*`), '[::]',
+  '127.*.*.*', '10.*.*.*', '192.168.*.*', '169.254.*.*', ...Array.from({ length: 16 }, (_, i) => `172.${16 + i}.*.*`), '[::]', '[::ffff:*:*]',
   'claude.ai', '*.claudeusercontent.com'];
 const STAGE_A_PERMS = {
   allow: ['WebSearch', 'WebFetch'],
@@ -1049,18 +1049,18 @@ describe('fenceOf (which runs may get a Tower key)', async () => {
     it('refuses a web run without --settings, or with any one required deny rule missing or altered', () => {
       expect(fenceOf(without('--settings', 2)).ok).toBe(false);
       expect(fenceOf(perms({ deny: undefined })).ok).toBe(false);
-      expect(WEB_REQUIRED_DENY).toHaveLength(43);
+      expect(WEB_REQUIRED_DENY).toHaveLength(44);
       for (const rule of WEB_REQUIRED_DENY) {
         expect(STAGE_A_PERMS.deny).toContain(rule);
         expect(fenceOf(perms({ deny: STAGE_A_PERMS.deny.filter((d) => d !== rule) })), rule).toEqual({ ok: false, reason: 'web-only run: a required deny rule is missing' });
         expect(fenceOf(perms({ deny: STAGE_A_PERMS.deny.map((d) => (d === rule ? d.toLowerCase() + 'x' : d)) })).ok, rule).toBe(false);
       }
       // the helper as it was live on 15 Dec 2026: no private ranges, no claude.ai. No key until it carries them.
-      const live = STAGE_A_PERMS.deny.filter((d) => !/\.\*\.\*\)$|\[::\]|claude/.test(d));
-      expect(live).toHaveLength(STAGE_A_PERMS.deny.length - 23);
+      const live = STAGE_A_PERMS.deny.filter((d) => !/\.\*\.\*\)$|\[::\]|ffff|claude/.test(d));
+      expect(live).toHaveLength(STAGE_A_PERMS.deny.length - 24);
       expect(fenceOf(perms({ deny: live })).ok).toBe(false);
       // forms that looked right but did not block anything when tried do not stand in for the ones that did
-      for (const [good, bad] of [['10.*.*.*', '10.*'], ['192.168.*.*', '192.168.*'], ['172.20.*.*', '172.*'], ['[::]', '[*]']])
+      for (const [good, bad] of [['10.*.*.*', '10.*'], ['192.168.*.*', '192.168.*'], ['172.20.*.*', '172.*'], ['[::]', '[*]'], ['[::ffff:*:*]', '[::ffff:*]']])
         expect(fenceOf(perms({ deny: STAGE_A_PERMS.deny.map((d) => d.replace(`domain:${good})`, `domain:${bad})`)) })).ok, bad).toBe(false);
       for (const h of LOCAL_HOSTS) expect(WEB_REQUIRED_DENY).toContain(`WebFetch(domain:${h})`);
     });

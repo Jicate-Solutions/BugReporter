@@ -353,20 +353,21 @@ const WEB_TOOLS = new Set(['WebSearch', 'WebFetch']);
  *   hand a page to its built-in "web-fetch" helper agent;
  * - WebFetch to this machine, the private IPv4 ranges, cloud metadata and local
  *   names. A "*" in the middle of a name stands for ONE part between two dots
- *   ("10.*" matches nothing useful, "10.*.*.*" the whole range). claude reads
+ *   or colons ("10.*" matches nothing useful, "10.*.*.*" the whole range;
+ *   "[::ffff:*:*]" is every IPv4 address written as IPv6). claude reads
  *   decimal, hex, octal and short spellings as the plain address first. Tried
  *   with claude 2.1.347;
  * - WebFetch to claude.ai and its content host, where claude's own login could count.
- * NOT covered: a public name that resolves to a private address, and IPv6
- * ranges (no rule for a range worked; claude itself refused every IPv6 address
- * tried). ACCOUNTS.md, "WEB-ONLY RUNS".
+ * NOT covered: a public name that resolves to a private address, and the IPv6
+ * private ranges fc00::/7 and fe80::/10 (one rule per way of writing them, over
+ * 100; claude itself refused every IPv6 address tried). ACCOUNTS.md, "WEB-ONLY RUNS".
  */
 export const WEB_REQUIRED_DENY = [
   'Bash', 'Read', 'Write', 'Edit', 'NotebookEdit', 'Task', 'Glob', 'Grep', DENY_ALL_MCP,
   ...['localhost', '127.0.0.1', '0.0.0.0', '[::1]', '169.254.169.254', 'metadata.google.internal',
     '*.local', '*.lan', '*.internal', '*.home.arpa', '*.localhost',
     '127.*.*.*', '10.*.*.*', '192.168.*.*', '169.254.*.*',
-    ...Array.from({ length: 16 }, (_, i) => `172.${16 + i}.*.*`), '[::]',
+    ...Array.from({ length: 16 }, (_, i) => `172.${16 + i}.*.*`), '[::]', '[::ffff:*:*]',
     'claude.ai', '*.claudeusercontent.com'].map((host) => `WebFetch(domain:${host})`)
 ];
 /** The whole option list of a web-only run. Anything else, a prompt argument or "--" included: no key. */
