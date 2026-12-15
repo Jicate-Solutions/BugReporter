@@ -134,9 +134,11 @@ beforeEach(() => {
 const FENCE = ['--setting-sources', 'project', '--permission-mode', 'dontAsk', '--strict-mcp-config', '--tools', 'Read,Grep,Glob'];
 const ARGS = ['-p', '--model', 'sonnet', '--append-system-prompt', 'a "quoted" arg', '--output-format', 'json', ...FENCE, '--allowedTools', 'Read(./**)'];
 
-// research-drain.mjs as it builds its two claude calls (copied from the helper's source, 15 Dec 2026).
+// research-drain.mjs as its next version builds its two claude calls (the live one of 15 Dec 2026 plus the private-range and claude.ai denies).
 const FS_DENY = ['Read(//c/Users/**)', 'Read(C:/Users/**)', 'Read(//c/jicate-ai/**)', 'Read(C:/jicate-ai/**)', 'Read(~/**)'];
-const LOCAL_HOSTS = ['localhost', '127.0.0.1', '0.0.0.0', '[::1]', '169.254.169.254', 'metadata.google.internal', '*.local', '*.lan', '*.internal', '*.home.arpa', '*.localhost'];
+const LOCAL_HOSTS = ['localhost', '127.0.0.1', '0.0.0.0', '[::1]', '169.254.169.254', 'metadata.google.internal', '*.local', '*.lan', '*.internal', '*.home.arpa', '*.localhost',
+  '127.*.*.*', '10.*.*.*', '192.168.*.*', '169.254.*.*', ...Array.from({ length: 16 }, (_, i) => `172.${16 + i}.*.*`), '[::]',
+  'claude.ai', '*.claudeusercontent.com'];
 const STAGE_A_PERMS = {
   allow: ['WebSearch', 'WebFetch'],
   deny: ['Bash', 'Read', 'Write', 'Edit', 'NotebookEdit', 'Task', 'Glob', 'Grep', 'mcp__*', ...FS_DENY, ...LOCAL_HOSTS.map((h) => `WebFetch(domain:${h})`)],
@@ -1047,12 +1049,19 @@ describe('fenceOf (which runs may get a Tower key)', async () => {
     it('refuses a web run without --settings, or with any one required deny rule missing or altered', () => {
       expect(fenceOf(without('--settings', 2)).ok).toBe(false);
       expect(fenceOf(perms({ deny: undefined })).ok).toBe(false);
-      expect(WEB_REQUIRED_DENY).toHaveLength(20);
+      expect(WEB_REQUIRED_DENY).toHaveLength(43);
       for (const rule of WEB_REQUIRED_DENY) {
         expect(STAGE_A_PERMS.deny).toContain(rule);
         expect(fenceOf(perms({ deny: STAGE_A_PERMS.deny.filter((d) => d !== rule) })), rule).toEqual({ ok: false, reason: 'web-only run: a required deny rule is missing' });
         expect(fenceOf(perms({ deny: STAGE_A_PERMS.deny.map((d) => (d === rule ? d.toLowerCase() + 'x' : d)) })).ok, rule).toBe(false);
       }
+      // the helper as it was live on 15 Dec 2026: no private ranges, no claude.ai. No key until it carries them.
+      const live = STAGE_A_PERMS.deny.filter((d) => !/\.\*\.\*\)$|\[::\]|claude/.test(d));
+      expect(live).toHaveLength(STAGE_A_PERMS.deny.length - 23);
+      expect(fenceOf(perms({ deny: live })).ok).toBe(false);
+      // forms that looked right but did not block anything when tried do not stand in for the ones that did
+      for (const [good, bad] of [['10.*.*.*', '10.*'], ['192.168.*.*', '192.168.*'], ['172.20.*.*', '172.*'], ['[::]', '[*]']])
+        expect(fenceOf(perms({ deny: STAGE_A_PERMS.deny.map((d) => d.replace(`domain:${good})`, `domain:${bad})`)) })).ok, bad).toBe(false);
       for (const h of LOCAL_HOSTS) expect(WEB_REQUIRED_DENY).toContain(`WebFetch(domain:${h})`);
     });
     it('refuses settings outside the strict shape on a web run', () => {
@@ -1197,6 +1206,23 @@ describe('refusalOf (which failed runs count as the account refused)', async () 
   it('a good answer that says "weekly limit" is never a refusal', () => {
     const ok = { code: 0, stderr: Buffer.alloc(0), stdout: Buffer.from(JSON.stringify({ type: 'result', is_error: false, result: 'You hit your weekly limit of coffee' })) };
     expect(refusalOf(ok)).toBe(null);
+  });
+  it('limit words in a web page (a stream-json "user" line) are not a refusal when the run then crashes', () => {
+    const run = (lines: string[], stderr = '') => refusalOf({ code: 1, stderr: Buffer.from(stderr), stdout: Buffer.from(lines.join('\n')) });
+    const call = JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'WebFetch' }] } });
+    const LIMIT = "You've hit your weekly limit · resets Nov 19";
+    for (const words of ['usage limit reached', 'Invalid API key', PHRASE, LIMIT]) {
+      const page = JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: words }] } });
+      expect(run([call, page]), words).toBe(null); // crashed straight after the page
+      expect(run([call, page.slice(0, -4)]), words).toBe(null); // ... with the line cut short
+      expect(run([page, '{"type":"assis']), words).toBe(null); // ... while writing the next line
+      // a real limit message still counts, wherever claude puts it
+      expect(run([call, page, JSON.stringify({ type: 'result', is_error: true, result: LIMIT })])).toBe('limit');
+      expect(run([call, page, JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: LIMIT }] } })])).toBe('limit');
+      expect(run([JSON.stringify({ type: 'result', is_error: true, result: LIMIT }), page])).toBe('limit');
+      expect(run([call, page], LIMIT)).toBe('limit');
+      expect(run([page, LIMIT])).toBe('limit');
+    }
   });
   it('an unrelated failure is not a refusal', () => {
     expect(failed('max turns reached')).toBe(null);

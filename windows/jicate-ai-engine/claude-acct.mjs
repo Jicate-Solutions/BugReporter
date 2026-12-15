@@ -351,14 +351,23 @@ const WEB_TOOLS = new Set(['WebSearch', 'WebFetch']);
  * - every file, shell, write, agent and MCP tool by name: a second lock behind
  *   --tools. "Task" also removes claude's Agent tool, through which claude can
  *   hand a page to its built-in "web-fetch" helper agent;
- * - WebFetch to this machine, cloud metadata and local names. This is NOT every
- *   private address: 192.168.x.x, 10.x.x.x and a public name that resolves to
- *   a private address are not covered (ACCOUNTS.md, "WEB-ONLY RUNS").
+ * - WebFetch to this machine, the private IPv4 ranges, cloud metadata and local
+ *   names. A "*" in the middle of a name stands for ONE part between two dots
+ *   ("10.*" matches nothing useful, "10.*.*.*" the whole range). claude reads
+ *   decimal, hex, octal and short spellings as the plain address first. Tried
+ *   with claude 2.1.347;
+ * - WebFetch to claude.ai and its content host, where claude's own login could count.
+ * NOT covered: a public name that resolves to a private address, and IPv6
+ * ranges (no rule for a range worked; claude itself refused every IPv6 address
+ * tried). ACCOUNTS.md, "WEB-ONLY RUNS".
  */
 export const WEB_REQUIRED_DENY = [
   'Bash', 'Read', 'Write', 'Edit', 'NotebookEdit', 'Task', 'Glob', 'Grep', DENY_ALL_MCP,
   ...['localhost', '127.0.0.1', '0.0.0.0', '[::1]', '169.254.169.254', 'metadata.google.internal',
-    '*.local', '*.lan', '*.internal', '*.home.arpa', '*.localhost'].map((host) => `WebFetch(domain:${host})`)
+    '*.local', '*.lan', '*.internal', '*.home.arpa', '*.localhost',
+    '127.*.*.*', '10.*.*.*', '192.168.*.*', '169.254.*.*',
+    ...Array.from({ length: 16 }, (_, i) => `172.${16 + i}.*.*`), '[::]',
+    'claude.ai', '*.claudeusercontent.com'].map((host) => `WebFetch(domain:${host})`)
 ];
 /** The whole option list of a web-only run. Anything else, a prompt argument or "--" included: no key. */
 const WEB_FLAGS = new Set(['-p', '--print', '--no-session-persistence', '--verbose', '--strict-mcp-config', '--disable-slash-commands']);
@@ -810,11 +819,15 @@ function runClaude(args, env, input) {
  * null. Any of the three rolls to the next account the same way. Only a failed run counts (non-zero exit, or a JSON result with
  * is_error) — the text of a good answer is never matched. stream-json's
  * rate_limit_event lines (present on every run) are ignored, and with JSON
- * output only stderr and the final result line are read.
+ * output only stderr and the final result line are read. Lines of type "user"
+ * are dropped first: in stream-json those are tool results, so web page text. A
+ * run that crashed right after reading a page that says "usage limit reached"
+ * would otherwise mark a good account as full. Claude's own limit message comes
+ * in an assistant or result line or on stderr, never in a "user" line.
  */
 export function refusalOf(run) {
   const outText = run.stdout.toString('utf8');
-  const lines = outText.split(/\r?\n/).filter((l) => l.trim() && !l.includes('"rate_limit_event"'));
+  const lines = outText.split(/\r?\n/).filter((l) => l.trim() && !l.includes('"rate_limit_event"') && !l.startsWith('{"type":"user"'));
   let isError = false;
   let parsedLast = false;
   const last = lines.at(-1);

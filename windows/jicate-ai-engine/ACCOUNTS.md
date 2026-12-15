@@ -136,20 +136,33 @@ Install (after the PR is merged and live; only on the Director's yes):
      "allow", and ALL of these in "deny": Bash, Read, Write, Edit,
      NotebookEdit, Task, Glob, Grep, mcp__*, and WebFetch(domain:...) for
      localhost, 127.0.0.1, 0.0.0.0, [::1], 169.254.169.254,
-     metadata.google.internal, *.local, *.lan, *.internal, *.home.arpa and
-     *.localhost. A prompt argument, "--", any other option or any other tool
+     metadata.google.internal, *.local, *.lan, *.internal, *.home.arpa,
+     *.localhost, 127.*.*.*, 10.*.*.*, 192.168.*.*, 169.254.*.*, 172.16.*.*
+     up to 172.31.*.* (16 rules), [::], claude.ai and
+     *.claudeusercontent.com (43 rules in all). A prompt argument, "--", any other option or any other tool
      beside the web ones: NO key, logged "fence: no Tower key (web-only run:
      ...)" or one of the older reasons.
        What is left: such a run reads outside pages while claude holds a key.
        The model is not shown the key and has no tool that reads it, but a
        page can steer what the run writes back and which addresses it
-       fetches, so whatever is in the PROMPT can leave the box. The deny list
-       does not cover private IP ranges (192.168.x.x, 10.x.x.x, 127.0.0.2) or
-       a public name that points at a private address. A helper can close the
-       ranges itself with extra deny rules, one "*" per number:
-       WebFetch(domain:192.168.*.*), WebFetch(domain:10.*.*.*),
-       WebFetch(domain:127.*.*.*), WebFetch(domain:172.16.*.*) to 172.31
-       (these worked in claude 2.1.347 on the Mac; not tried on the box).
+       fetches, so whatever is in the PROMPT can leave the box.
+       The address rules were tried one by one with claude 2.1.347 on the Mac
+       (15 Dec 2026). Each range needs one "*" per number: "10.*" and
+       "192.168.*" blocked nothing. Decimal, hex, octal and short spellings
+       (https://2130706434, 0x7f.0.0.2, 127.2) are turned into the plain
+       address before the rule is checked, so they are blocked too. Wildcards
+       in these rules need claude 2.1.172 or later: check the box's version.
+       STILL REACHABLE: a public NAME that points at a private address. With
+       every rule in place claude still tried to connect to 127.0.0.1 through
+       such a name. Only a Windows firewall rule on the box closes that.
+       IPv6 ranges (fc00::/7, fe80::/10, IPv4-mapped): no rule for a range
+       worked, so none is required. claude itself refused every IPv6 address
+       tried ("hostnames without a dot"); that is claude's choice, not ours,
+       and a later version could change it.
+       research-drain as it was live on 15 Dec 2026 lacks 23 of these rules: its
+       stage A gets no key until its next version is installed (its no-tools
+       stage B does). Its time limit also throws away output the shim is still
+       holding, so a stage A stopped at 25 minutes loses its partial notes.
        BEFORE pointing research-drain at <SHIM>: run one probe job on the box
        and read the "system"/"init" line of the stream: "tools" must list only
        WebSearch and WebFetch. A claude.ai sign-in can make claude read pages
@@ -431,6 +444,8 @@ How it behaves:
   (non-zero exit or is_error) with a limit message, a bad-key message, or the
   message "Your organization has disabled Claude subscription access for
   Claude Code" (logged refused=limit, refused=auth, refused=org).
+  Text a tool brought in (stream-json lines of type "user", such as a web page
+  that says "usage limit reached") never counts.
 - Each account is tried at most once per run; then the box's own sign-in once.
 - The Tower remembers a refusal for 30 minutes for every lane, so later jobs do
   not each spend a failed run on the same account. Order: priority list under
