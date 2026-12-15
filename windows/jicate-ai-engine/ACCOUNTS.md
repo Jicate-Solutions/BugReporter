@@ -145,12 +145,19 @@ Install (after the PR is merged and live; only on the Director's yes):
        page can steer what the run writes back and which addresses it
        fetches, so whatever is in the PROMPT can leave the box. The deny list
        does not cover private IP ranges (192.168.x.x, 10.x.x.x, 127.0.0.2) or
-       a public name that points at a private address.
+       a public name that points at a private address. A helper can close the
+       ranges itself with extra deny rules, one "*" per number:
+       WebFetch(domain:192.168.*.*), WebFetch(domain:10.*.*.*),
+       WebFetch(domain:127.*.*.*), WebFetch(domain:172.16.*.*) to 172.31
+       (these worked in claude 2.1.347 on the Mac; not tried on the box).
        BEFORE pointing research-drain at <SHIM>: run one probe job on the box
        and read the "system"/"init" line of the stream: "tools" must list only
        WebSearch and WebFetch. A claude.ai sign-in can make claude read pages
        through its own "web-fetch" agent (the Agent tool); the Task deny rule
        removes that tool, which was seen on the Mac with a dummy key only.
+       Any other tool in the list: stop. WebSearch alone: the run is safe but
+       cannot open pages (claude withholds WebFetch when it cannot load the
+       account's policy, or may expect the removed agent to do it).
      Any other run (Bash, PowerShell, Edit, Write, Task, mcp__*, a web tool
      beside any other tool, a missing piece) runs on the box's own sign-in, logged
      "fence: no Tower key (<reason>)". So a prompt-injected job that can shell
