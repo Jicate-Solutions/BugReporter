@@ -147,10 +147,10 @@ const CLAUDE_BIN = process.env.CLAUDE_BIN || 'claude';
 // OUTSIDE any repo: `claude -p` walks up from its cwd and loads any CLAUDE.md
 // or .claude settings it finds.
 const SANDBOX    = process.env.SANDBOX || join(tmpdir(), 'jicate-ai-sandbox');
-// Pause after every account hit its limit: 1 min, doubling each time it happens
-// again in a row, up to 30 min; back to 1 min after the next job that works.
+// Pause after every account hit its limit: always 1 min, so a refilled account
+// is picked up within about a minute (Director, 2026-12-16). It used to double
+// up to 30 min.
 const RATE_LIMIT_PAUSE_MS = 60_000;
-const RATE_LIMIT_PAUSE_MAX_MS = 30 * 60_000;
 const ACCOUNTS_DIR = process.env.ACCOUNTS_DIR || resolve(HERE, 'accounts');
 const LABEL_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 // After an account hits its limit, skip it for 30 min; after its key fails, 6 h.
@@ -1115,7 +1115,6 @@ async function main() {
   if (SELFTEST) return selftest();
   log(`start runner=${RUNNER} url=${BASE} idle=${IDLE_MS}ms oneshot=${ONESHOT} bin=${CLAUDE_BIN} kinds=${detectKinds().join(',')}`);
   let netFails = 0;
-  let limitHits = 0;
   let lastAlive = Date.now();
   for (;;) {
     let outcome = { worked: false };
@@ -1146,13 +1145,9 @@ async function main() {
       lastAlive = Date.now();
     }
     if (outcome.rateLimited) {
-      limitHits += 1;
-      const pause = Math.min(RATE_LIMIT_PAUSE_MS * 2 ** (limitHits - 1), RATE_LIMIT_PAUSE_MAX_MS);
-      log(`pausing ${pause / 1000}s after a rate limit (hit ${limitHits} in a row)`);
-      await new Promise((r) => setTimeout(r, pause));
-    } else if (outcome.worked) {
-      limitHits = 0;
-    } else {
+      log(`pausing ${RATE_LIMIT_PAUSE_MS / 1000}s after a rate limit`);
+      await new Promise((r) => setTimeout(r, RATE_LIMIT_PAUSE_MS));
+    } else if (!outcome.worked) {
       await new Promise((r) => setTimeout(r, IDLE_MS));
     }
   }
