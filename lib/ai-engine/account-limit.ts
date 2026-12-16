@@ -105,6 +105,12 @@ export type LimitReport = {
   resetsAt?: number | null;
   /** Which window ran out, when the reporter knows. */
   window?: LimitWindow | null;
+  /**
+   * The reset is real but the limit is not proven to be that window's: the
+   * mark keeps the reset time yet stays ESTIMATED, so a later reading under
+   * LIMIT_CLEAR_BELOW frees it (resetFromReading step 2).
+   */
+  estimated?: boolean;
 };
 
 /**
@@ -141,7 +147,7 @@ export function limitMarkUpdate(row: ReadingRow | null | undefined, report: Limi
   const stored = ms(row?.[`${window}_resets_at`]);
   const storedFull = util != null && Number(util) >= 1 && stored > until;
   if (storedFull) until = stored;
-  const estimated = !known && !storedFull;
+  const estimated = (!known || report.estimated === true) && !storedFull;
   return {
     window,
     until,
@@ -208,7 +214,10 @@ export function guardReading<T extends ReadingRow & { updated_at?: string | null
  *    window is the one that ran out;
  * 2. else the 5-hour window's reset, when still ahead (the window a guess
  *    would be written to; the weekly one is never taken on a guess: it could
- *    bench a lightly used account for days);
+ *    bench a lightly used account for days). The reading says that window
+ *    has room, so this mark is ESTIMATED: it keeps the real reset time, but a
+ *    later reading under LIMIT_CLEAR_BELOW frees it, so an account with room
+ *    is not benched for up to 5 hours (buildwise, review of #117, point 4);
  * 3. else nothing: the caller holds 30 minutes.
  */
 export function resetFromReading(row: ReadingRow | null | undefined, now: number): LimitReport {
@@ -217,16 +226,17 @@ export function resetFromReading(row: ReadingRow | null | undefined, now: number
     .sort((a, b) => a.reset - b.reset)[0];
   if (pick) return { resetsAt: pick.reset, window: pick.w };
   const five = ms(row?.five_hour_resets_at);
-  return five > now ? { resetsAt: five, window: 'five_hour' } : { resetsAt: null };
+  return five > now ? { resetsAt: five, window: 'five_hour', estimated: true } : { resetsAt: null };
 }
 
 /**
  * Claude's own words for a PLAN limit (not "overloaded" or a bare 429). The
  * same wording the lanes match (windows/jicate-ai-engine/claude-acct.mjs,
- * LIMIT_RE) without the generic rate-limit words.
+ * PLAN_LIMIT_RE). "Context limit reached" or "maximum turns limit reached" is
+ * about one long run, never the account, so a bare "limit reached" is not here.
  */
 const PLAN_LIMIT_RE =
-  /usage limit|hit your [a-z0-9 -]{0,20}limit|reached your [a-z0-9 -]{0,20}limit|limit reached|(?:weekly|session|5-hour) limit\W{0,3}resets/i;
+  /usage limit|(?:hit|reached) your (?![a-z0-9 -]{0,20}\b(?:context|turns?|tokens?)\b)[a-z0-9 -]{0,20}limit|(?:weekly|session|5-hour) limit(?: reached|\W{0,3}resets)|limit reached\|\d{10}\b/i;
 
 /** True only for Claude's plan-limit wording; false for "overloaded", a bare 429 or "too many requests". */
 export function isPlanLimit(error: string | null | undefined): boolean {
