@@ -411,30 +411,18 @@ How it behaves:
   when the Tower URL is not https, go on the box's own sign-in as before.
 
 Risks to know:
-- If a lane token leaks, the holder gets at most 3 DIFFERENT account keys per
-  rolling hour. The Tower accepts refused= only for an account it handed THAT
-  lane in the last 30 minutes (else 400 REFUSED_NOT_HANDED, logged "lane:
-  refused label not handed to this lane"), so a holder cannot jump to a chosen
-  account or bench accounts it never got. And it hands one lane token at most
-  3 distinct accounts per rolling hour (else 429 ACCOUNT_CAP_REACHED, logged
-  "lane: account cap reached" plus an "ALERT account cap reached" line in the
-  Vercel logs, nothing benched); handing an account it already got this hour
-  again is fine. The cap reads, per stored account, only the LATEST time this
-  lane was handed it (one small query per account), so no database row limit
-  or flood of re-hands can hide an account from it. It is a speed limit, not a
-  wall: a patient holder still gets every key in about (accounts / 3) hours,
-  so a "lane: account cap reached" row on AI Routines is worth a look.
-  TODAY NOBODY IS NOTIFIED: the "ALERT" is only a line in the Vercel logs, and
-  the row only shows if someone opens AI Routines. Follow-up: a rule in
-  lib/ai-engine/watch.ts that emails the Director on "lane: account cap
-  reached" rows (like its 90%-of-allowance rule). Each roll it does take benches that account for
-  every lane for 30 min. Rate limit (120/min, 60 rolls per 10 min), the log on
-  AI Routines and revoking the token are the other limits. Keep
-  maxlane-biometric.env readable by the box user only (new-runner-token.ps1
-  does this).
-- The cap also binds the real drains: when Box 1 burns through 3 accounts in
-  an hour, further runs get 429 and go on the box's own sign-in (logged
-  "tower: tower 429 ACCOUNT_CAP_REACHED") until the oldest grant is an hour old.
+- If a lane token leaks, the holder can get EVERY stored account key within
+  minutes. Until 2026-12-16 a lane was handed at most 3 distinct accounts per
+  rolling hour. The Director removed that limit on 2026-12-16, with this risk
+  stated, after three full accounts used up the hour and a refilled account was
+  refused. If a leak is suspected: revoke the token, then replace every stored
+  account key.
+- What still limits a holder: refused= is accepted only for an account handed to
+  THAT lane in the last 30 minutes (else 400 REFUSED_NOT_HANDED); 120 asks per
+  minute and 60 rolls per 10 minutes; every handout is logged on AI Routines;
+  the token can be revoked. Each roll benches that account for every lane for
+  30 min. Keep maxlane-biometric.env readable by the box user only
+  (new-runner-token.ps1 does this).
 - The token is not tied to one machine: ai_runner_tokens has no host column
   and ?host= is self-reported, log only. Follow-up: add a host binding.
 - The token file is readable by every Claude run on Box 1 (same Windows user;

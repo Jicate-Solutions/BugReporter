@@ -19,19 +19,14 @@
  *        ai_account_key_fetches) in the last 30 minutes; any other label → 400
  *        REFUSED_NOT_HANDED and nothing is benched (W12 review, PR #93). So a
  *        leaked token cannot jump to a chosen account or bench accounts it was
- *        never given. Walking the list one grant at a time is stopped by the
- *        account cap below.
+ *        never given. There is no cap on how many accounts one lane may be
+ *        handed (removed 2026-12-16, Director's decision).
  *   ?host=<computer name>          optional, for the log only.
  *
  * 200 { label, key }   run on this account (key in memory only, never logged)
  * 400                  bad refused list, or a refused label not handed to this lane
  * 409 NO_ACCOUNT_LEFT  every stored account was refused; { retry_after_seconds }
  * 429 RATE_LIMITED     too many requests (Retry-After header)
- * 429 ACCOUNT_CAP_REACHED  the pick would be a 4th distinct account handed to
- *                      this token in the last hour (LANE_MAX_ACCOUNTS = 3);
- *                      nothing is benched; Retry-After = when the oldest grant
- *                      leaves the hour. Re-handing an account already handed
- *                      this hour is allowed.
  * 403 / 401            wrong or unknown token
  * 503                  counter, database, key or log could not be read or
  *                      written (fails CLOSED: no key leaves without its log row)
@@ -57,7 +52,7 @@ import { createHash } from 'crypto';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { checkEngineRunnerAuth, LANE_PREFIX } from '@/lib/ai-engine/runner-auth';
 import { openAccountKey } from '@/lib/ai-engine/account-keys';
-import { chooseLaneAccount, LANE_REFUSAL_MS, LANE_MAX_ACCOUNTS, LANE_CAP_WINDOW_MS } from '@/lib/ai-engine/accounts';
+import { chooseLaneAccount, LANE_REFUSAL_MS, LANE_CAP_WINDOW_MS } from '@/lib/ai-engine/accounts';
 import { markedUntil } from '@/lib/ai-engine/account-limit';
 
 export const dynamic = 'force-dynamic';
@@ -148,9 +143,7 @@ export async function GET(request: NextRequest) {
 
   // When this lane was LAST handed each stored account in the last hour: one
   // small query per account (latest row only), so no row cap or row order can
-  // hide an account. A plain read of every grant row was cut at PostgREST's
-  // max_rows, and ~1000 re-hands of one account then hid the others from the
-  // cap (W12 re-review, PR #93). Unreadable → fail closed.
+  // hide an account from the ownership check below (W12 re-review, PR #93). Unreadable → fail closed.
   const capSince = new Date(now - LANE_CAP_WINDOW_MS).toISOString();
   const latest = await Promise.all(
     labels.map((l) =>
@@ -196,22 +189,6 @@ export async function GET(request: NextRequest) {
     if (until != null) limitedUntil.set(r.label, until);
   }
   const choice = chooseLaneAccount(readings, labels, refused, refusedAt, now, limitedUntil);
-
-  // Per-token cap (W12, PR #93): at most LANE_MAX_ACCOUNTS distinct accounts
-  // handed to one lane token per rolling hour. A new account past the cap →
-  // 429, and this request's refusals are NOT written (nothing benched). An
-  // account already handed this hour may be handed again.
-  if (choice.label !== null && !handedAt.has(choice.label) && handedAt.size >= LANE_MAX_ACCOUNTS) {
-    // Free again when the account handed longest ago has not been re-handed for an hour.
-    const oldest = Math.min(...handedAt.values());
-    const wait = Math.max(1, Math.ceil((oldest + LANE_CAP_WINDOW_MS - now) / 1000));
-    // An ALERT line for the logs, besides the row on AI Routines: a lane at the
-    // cap is either a very bad hour for the accounts or a leaked token.
-    console.warn(`[ai-engine/lane-key] ALERT account cap reached: runner=${runner} handed=${handedAt.size} in the last hour`);
-    await log('-', false, 'lane: account cap reached');
-    return fail('ACCOUNT_CAP_REACHED', `This lane was handed ${LANE_MAX_ACCOUNTS} accounts in the last hour.`, 429,
-      { retry_after_seconds: wait }, { 'Retry-After': String(wait) });
-  }
 
   // Claude's refusal, reported by the lane: remembered for every lane.
   // A refusal that cannot be written would be forgotten: fail closed.
