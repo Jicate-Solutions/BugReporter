@@ -201,6 +201,25 @@ describe.each(CASES)('$name', (c) => {
   });
 });
 
+describe('a stored hash is not enough on its own', () => {
+  const sha = (k: string) => createHash('sha256').update(k).digest('hex');
+
+  it('refuses the public key as the server key, even when its hash is stored', async () => {
+    const res = await call(CASES[0], { 'X-API-Key': SERVER_KEY, 'X-Server-Key': SERVER_KEY });
+    expect(res.status).toBe(401);
+    expect((await errorCode(res))?.code).toBe('INVALID_SERVER_KEY');
+    expect(db.serverKeyLookups).toBe(0);
+  });
+
+  it('refuses a key without the brs_ prefix, even when its hash is stored', async () => {
+    db.serverKeyHash = sha('chosen-key');
+    const res = await call(CASES[0], { 'X-API-Key': PUBLIC_KEY, 'X-Server-Key': 'chosen-key' });
+    expect(res.status).toBe(401);
+    expect((await errorCode(res))?.code).toBe('INVALID_SERVER_KEY');
+    expect(db.serverKeyLookups).toBe(0);
+  });
+});
+
 describe('submit (POST /api/v1/public/bug-reports)', () => {
   it('works from a browser with only the public key, and never looks up a server key', async () => {
     db.serverKeyHash = undefined; // even with the migration unapplied

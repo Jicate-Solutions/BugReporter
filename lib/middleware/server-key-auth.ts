@@ -20,11 +20,15 @@ import { withApiKeyAuth, createApiErrorResponse } from './api-key-auth';
  * X-Server-Key is deliberately NOT in PUBLIC_CORS_HEADERS' allowed headers, so
  * a browser cannot send it cross-origin even if someone leaked it into one.
  *
- * Fails closed: no header, wrong key, an app with no key set, or any lookup
- * error (including the column not existing yet) all answer 401.
+ * Fails closed: no header, wrong key, a key without the brs_ prefix, the public
+ * key sent again, an app with no key set, or any lookup error (including the
+ * column not existing yet) all answer 401.
  */
 
 export const SERVER_KEY_HEADER = 'X-Server-Key';
+
+/** Every key from fn_issue_app_server_key starts with this; the public key does not. */
+export const SERVER_KEY_PREFIX = 'brs_';
 
 const SERVER_KEY_MESSAGE =
   "This endpoint must be called from your app's server with its server key, not from a browser.";
@@ -56,6 +60,14 @@ export async function checkServerKey<T>(
   const presented = request.headers.get(SERVER_KEY_HEADER);
   if (!presented) {
     return createApiErrorResponse<T>('SERVER_KEY_REQUIRED', SERVER_KEY_MESSAGE, 401);
+  }
+
+  // The public key can never double as the server key, whatever is stored.
+  if (
+    !presented.startsWith(SERVER_KEY_PREFIX) ||
+    presented === request.headers.get('X-API-Key')
+  ) {
+    return createApiErrorResponse<T>('INVALID_SERVER_KEY', SERVER_KEY_MESSAGE, 401);
   }
 
   try {
