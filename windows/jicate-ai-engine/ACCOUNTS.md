@@ -448,6 +448,10 @@ How it behaves:
   Claude Code" (logged refused=limit, refused=auth, refused=org).
   Text a tool brought in (stream-json lines of type "user", such as a web page
   that says "usage limit reached") never counts.
+- The REPORT to the Tower ("this account is full", which every box then obeys)
+  is stricter than the roll: only Claude's plan-limit words, only on stderr or
+  in the failed result line. "Context limit reached", or limit words the model
+  itself wrote, may roll that one run but never mark the account.
 - Each account is tried at most once per run; then the box's own sign-in once.
   EXCEPTION (since 2026-12-16): a run makes 6 tries in all. If 6 or more
   accounts are full and none is marked full or was refused in the last 30 min,

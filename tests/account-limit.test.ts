@@ -198,8 +198,22 @@ describe('POST /api/internal/ai-engine/account-limit', () => {
   it('without a reset time, a lightly used account keeps its real stored 5-hour reset', async () => {
     const stored = account('ainursing').five_hour_resets_at;
     const body = await (await report({ label: 'ainursing' })).json();
-    expect(body).toMatchObject({ window: 'five_hour', estimated: false, until: stored });
-    expect(account('ainursing')).toMatchObject({ five_hour_util: 1, five_hour_resets_at: stored });
+    expect(body).toMatchObject({ window: 'five_hour', estimated: true, until: stored });
+    expect(account('ainursing')).toMatchObject({ five_hour_util: 1, five_hour_resets_at: stored, reported_by: 'limit?:jicate-3' });
+  });
+
+  it('that low-reading mark is freed by a later reading under 95%, not by 99%', async () => {
+    await report({ label: 'ainursing' });
+    const admin = (await import('@/lib/supabase/admin')).createAdminClient();
+    expect(await pickAuto(admin, ['default', 'ainursing', 'aiahs'])).toBe('aiahs');
+    const resets = Math.floor(new Date(account('ainursing').five_hour_resets_at as string).getTime() / 1000);
+    db.completeStatus = 'done';
+    await new Promise((r) => setTimeout(r, 5)); // the reading is taken after the mark
+    await complete({ answer: 'ok', usage: { account: 'ainursing', limits: { five_hour: 0.99, seven_day: 0.2, five_hour_resets_at: resets, seven_day_resets_at: resets + 86_400 } } });
+    expect(account('ainursing').five_hour_util).toBe(1);
+    await new Promise((r) => setTimeout(r, 5));
+    await complete({ answer: 'ok', usage: { account: 'ainursing', limits: { five_hour: 0.3, seven_day: 0.2, five_hour_resets_at: resets, seven_day_resets_at: resets + 86_400 } } });
+    expect(account('ainursing')).toMatchObject({ five_hour_util: 0.3, reported_by: 'jicate-3' });
   });
 
   it('without any reset time, stored or given, the mark holds 30 minutes, an estimate', async () => {
@@ -303,7 +317,7 @@ describe('rate_limited on /complete marks the account', () => {
   it('a plan limit with no reset in the run keeps the real stored reset', async () => {
     const stored = account('ainursing').five_hour_resets_at;
     await complete({ error: "claude error: You've reached your Fable limit.", retry: true, rate_limited: true, usage: { account: 'ainursing' } });
-    expect(account('ainursing')).toMatchObject({ five_hour_util: 1, five_hour_resets_at: stored, reported_by: 'limit:jicate-3' });
+    expect(account('ainursing')).toMatchObject({ five_hour_util: 1, five_hour_resets_at: stored, reported_by: 'limit?:jicate-3' });
   });
 
   it('a mark written while a success is being stored is not lost', async () => {
