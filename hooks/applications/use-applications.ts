@@ -98,11 +98,25 @@ export function useCreateApplication(organizationSlug: string) {
   const router = useRouter();
 
   const createApplication = useCallback(
-    async (payload: CreateApplicationPayload) => {
+    async (
+      payload: CreateApplicationPayload,
+      opts?: { afterCreate?: (app: Application) => Promise<void> }
+    ) => {
       try {
         setCreating(true);
 
         const newApp = await ApplicationClientService.createApplication(payload);
+
+        // Extra saves that belong to the same submit (the Director's client
+        // value). The app already exists, so a failure here is reported, not
+        // thrown: the user still lands on their new app.
+        if (opts?.afterCreate) {
+          try {
+            await opts.afterCreate(newApp);
+          } catch (extraErr) {
+            console.error('[hooks/applications] afterCreate error:', extraErr);
+          }
+        }
 
         toast.success('Application created successfully!');
 

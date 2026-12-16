@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Copy, Eye, EyeOff, Check } from 'lucide-react';
 import toast from 'react-hot-toast';
+import { maskApiKey } from '@/lib/utils/mask-api-key';
 
 interface ApiKeyDisplayProps {
   apiKey: string;
@@ -28,13 +29,6 @@ export function ApiKeyDisplay({ apiKey, label = 'API Key' }: ApiKeyDisplayProps)
       console.error('Failed to copy:', err);
       toast.error('Failed to copy API key');
     }
-  };
-
-  const maskApiKey = (key: string): string => {
-    if (key.length <= 12) return '••••••••••••';
-    const prefix = key.substring(0, 3);
-    const suffix = key.substring(key.length - 4);
-    return `${prefix}${'•'.repeat(key.length - 7)}${suffix}`;
   };
 
   return (

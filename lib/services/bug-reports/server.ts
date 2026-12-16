@@ -98,12 +98,22 @@ export class BugReportServerService {
       // NB: `priority` is deliberately absent from this select. There is no
       // priority column on bug_reports — asking PostgREST for it made this whole
       // query error out, so these stats never rendered at all.
-      const { data: bugs, error } = await supabase
-        .from('bug_reports')
-        .select('status, category, created_at')
-        .eq('organization_id', organizationId);
-
-      if (error) throw error;
+      // Page through every row: a plain select is capped at 1000 rows by
+      // PostgREST, which made Total Bugs stop at 1000 (29 Nov 2026: 1248 real).
+      const PAGE = 1000;
+      const bugs: { status: string; category: string; created_at: string }[] = [];
+      for (let from = 0; ; from += PAGE) {
+        const { data, error } = await supabase
+          .from('bug_reports')
+          .select('status, category, created_at')
+          .eq('organization_id', organizationId)
+          .order('created_at', { ascending: true })
+          .range(from, from + PAGE - 1);
+        if (error) throw error;
+        const rows = data ?? [];
+        bugs.push(...rows);
+        if (rows.length < PAGE) break;
+      }
 
       const countByStatus = (status: BugReportStatus) =>
         bugs?.filter((b) => b.status === status).length || 0;

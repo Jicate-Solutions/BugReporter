@@ -6,10 +6,15 @@ import {
   corsPreflightResponse,
 } from '@/lib/middleware/api-key-auth';
 import { withServerKeyAuth } from '@/lib/middleware/server-key-auth';
+import { pausedForSecurityFix } from '@/lib/middleware/reporter-routes-paused';
 import {
   getBugPortalConfig,
   normalizeReporterEmail,
 } from '@/lib/services/bug-portal/config';
+import {
+  enforceRateLimit,
+  REPORTER_WRITE_RATE_LIMIT,
+} from '@/lib/middleware/rate-limit';
 import type {
   GetBugReportDetailsResponse,
   UpdateBugReportStatusRequest,
@@ -46,7 +51,7 @@ function serviceClient() {
  * - reporter_email: REQUIRED
  * - include_messages: include the thread (default true)
  */
-export const GET = withServerKeyAuth(
+export const GET = pausedForSecurityFix(withServerKeyAuth(
   async (
     request: NextRequest,
     context: ApiRequestContext,
@@ -136,7 +141,7 @@ export const GET = withServerKeyAuth(
       );
     }
   }
-);
+));
 
 /**
  * PATCH /api/v1/public/bug-reports/:id
@@ -151,13 +156,20 @@ export const GET = withServerKeyAuth(
  * Request body:
  * - resolution_notes: the note to append
  */
-export const PATCH = withServerKeyAuth(
+export const PATCH = pausedForSecurityFix(withServerKeyAuth(
   async (
     request: NextRequest,
     context: ApiRequestContext,
     routeContext?: { params: Promise<Record<string, string>> }
   ) => {
     try {
+      const limited = await enforceRateLimit(
+        context,
+        'bug-reports:update',
+        REPORTER_WRITE_RATE_LIMIT
+      );
+      if (limited) return limited;
+
       const params = await routeContext!.params;
       const { id } = params;
       const body = (await request.json()) as UpdateBugReportStatusRequest & {
@@ -264,7 +276,7 @@ export const PATCH = withServerKeyAuth(
       );
     }
   }
-);
+));
 
 export async function OPTIONS() {
   return corsPreflightResponse();

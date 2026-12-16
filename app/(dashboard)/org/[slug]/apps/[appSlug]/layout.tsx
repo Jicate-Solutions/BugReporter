@@ -5,6 +5,8 @@ import Link from 'next/link';
 import { Button } from '@/components/ui/button';
 import { ArrowLeft, Bug, ExternalLink, Settings } from 'lucide-react';
 import { AppTabNav } from './_components/app-tab-nav';
+import { createClient } from '@/lib/supabase/server';
+import { getClientValueAccess } from '@/lib/client-value/access';
 
 /**
  * Shell for the per-app control surface: a persistent header + the tab bar, with
@@ -26,6 +28,9 @@ export default async function ApplicationLayout({
 
   const application = await ApplicationServerService.getApplicationBySlug(organization.id, appSlug);
   if (!application) notFound();
+
+  // The Client value tab exists only for the Director (decided here, on the server).
+  const showValue = (await getClientValueAccess(await createClient())).allowed;
 
   return (
     <div className="space-y-6">
@@ -69,7 +74,7 @@ export default async function ApplicationLayout({
       </div>
 
       {/* Tab bar */}
-      <AppTabNav slug={slug} appSlug={appSlug} />
+      <AppTabNav slug={slug} appSlug={appSlug} showValue={showValue} />
 
       {/* Active tab */}
       <div>{children}</div>

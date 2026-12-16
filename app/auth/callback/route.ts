@@ -3,6 +3,12 @@ import { NextRequest, NextResponse } from 'next/server';
 import { cookies } from 'next/headers';
 import { SuperAdminServerService } from '@/lib/services/super-admins/server';
 import { InvitationServerService } from '@/lib/services/invitations/server';
+import { hasAppMemberships } from '@/lib/services/app-viewer/server';
+import {
+  NEXT_PATH_COOKIE,
+  destinationAfterApproval,
+  safeNextPath
+} from '@/lib/auth/next-path';
 
 /**
  * OAuth Callback Handler
@@ -74,12 +80,17 @@ export async function GET(request: NextRequest) {
         }
       }
 
+      // The page a signed-out visitor asked for before being sent to sign in
+      // (set by the proxy). Read once, then cleared; only a same-site path.
+      const next = safeNextPath(cookieStore.get(NEXT_PATH_COOKIE)?.value);
+      cookieStore.delete(NEXT_PATH_COOKIE);
+
       // Check if user is super admin
       const isSuperAdmin = await SuperAdminServerService.checkIsSuperAdmin(user.id);
 
       if (isSuperAdmin) {
         console.log('[OAuth Callback] Super admin detected, redirecting to admin dashboard');
-        return NextResponse.redirect(new URL('/admin/dashboard', origin));
+        return NextResponse.redirect(new URL(next ?? '/admin/dashboard', origin));
       }
 
       // Check if user needs approval
@@ -153,40 +164,52 @@ export async function GET(request: NextRequest) {
         console.error('[OAuth Callback] Error fetching organizations:', orgsError);
       }
 
+      const email = user.email || '';
+
       if (orgMemberships && orgMemberships.length > 0) {
         // Get first organization
         const firstOrg = orgMemberships[0].organizations;
 
         if (firstOrg && typeof firstOrg === 'object' && 'slug' in firstOrg) {
           console.log('[OAuth Callback] User has orgs, redirecting to:', firstOrg.slug);
-          return NextResponse.redirect(new URL(`/org/${firstOrg.slug}`, origin));
+          return NextResponse.redirect(
+            new URL(
+              destinationAfterApproval({
+                next,
+                firstOrgSlug: String(firstOrg.slug),
+                hasInvitations: false,
+                hasAppMemberships: false,
+                email
+              }),
+              origin
+            )
+          );
         }
       }
 
       // Check for pending invitations using server service (bypasses RLS)
       console.log('[OAuth Callback] Checking for invitations for email:', user.email);
-      const invitations = await InvitationServerService.getPendingInvitationsByEmail(user.email || '');
+      const invitations = await InvitationServerService.getPendingInvitationsByEmail(email);
       console.log('[OAuth Callback] Invitations found:', invitations?.length || 0);
+      const hasInvitations = !!invitations && invitations.length > 0;
 
-      if (invitations && invitations.length > 0) {
-        // User has pending invitations - redirect to accept page
-        console.log('[OAuth Callback] User has pending invitations, redirecting to accept page');
-        return NextResponse.redirect(
-          new URL(`/auth/accept-invitations?email=${encodeURIComponent(user.email || '')}`, origin)
-        );
-      }
+      // Added to one or more applications, but not to their organization (an
+      // app "viewer", for one): they get the "My apps" page, which shows only
+      // their own apps.
+      const appMember = hasInvitations ? false : await hasAppMemberships(supabase, user.id);
 
-      // Approved, but nobody has assigned them to an organization yet. This is a
-      // different problem from "waiting on an admin to approve you" and the
-      // waiting page needs to say so - otherwise admins who already approved the
-      // user are told, wrongly, that approval is still outstanding.
-      console.log('[OAuth Callback] User approved but has no org assignment, showing waiting page');
-      return NextResponse.redirect(
-        new URL(
-          `/auth/waiting-access?email=${encodeURIComponent(user.email || '')}&reason=no_organization`,
-          origin
-        )
-      );
+      // Otherwise: approved, but nobody has assigned them to an organization
+      // yet. This is a different problem from "waiting on an admin to approve
+      // you" and the waiting page says so.
+      const destination = destinationAfterApproval({
+        next,
+        firstOrgSlug: null,
+        hasInvitations,
+        hasAppMemberships: appMember,
+        email
+      });
+      console.log('[OAuth Callback] No org membership, redirecting to:', destination.split('?')[0]);
+      return NextResponse.redirect(new URL(destination, origin));
     } catch (error) {
       console.error('[OAuth Callback] Unexpected error:', error);
       return NextResponse.redirect(

@@ -14,6 +14,17 @@ export type { LeaderboardPanelProps } from './components/LeaderboardPanel';
 export { useBugReporter } from './hooks/useBugReporter';
 export type { ApiClientConfig } from './api/client';
 
+// AI helper (1.4.0): run the app's approved AI tasks with the same API key.
+export { runAiTask } from './api/ai';
+export type {
+  AiTaskError,
+  AiTaskOutcome,
+  AiTaskStatus,
+  RunAiTaskOptions,
+} from './api/ai';
+export { useAiTask } from './hooks/useAiTask';
+export type { UseAiTaskOptions, UseAiTaskResult } from './hooks/useAiTask';
+
 // Re-exported for consumers, matching the published surface.
 export type {
   ApiResponse,

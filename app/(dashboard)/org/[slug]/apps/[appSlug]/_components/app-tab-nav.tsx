@@ -10,9 +10,18 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { cn } from '@/lib/utils';
-import { LayoutDashboard, Bug, Sparkles, CalendarClock, Activity, type LucideIcon } from 'lucide-react';
+import { LayoutDashboard, Bug, Sparkles, CalendarClock, Activity, IndianRupee, type LucideIcon } from 'lucide-react';
 
-export function AppTabNav({ slug, appSlug }: { slug: string; appSlug: string }) {
+export function AppTabNav({
+  slug,
+  appSlug,
+  showValue = false
+}: {
+  slug: string;
+  appSlug: string;
+  /** Client value tab: the server passes true only for the Director. */
+  showValue?: boolean;
+}) {
   const pathname = usePathname();
   const base = `/org/${slug}/apps/${appSlug}`;
 
@@ -21,7 +30,8 @@ export function AppTabNav({ slug, appSlug }: { slug: string; appSlug: string }) 
     { label: 'Bugs', href: `${base}/bugs`, icon: Bug },
     { label: 'AI', href: `${base}/ai`, icon: Sparkles },
     { label: 'Routines', href: `${base}/routines`, icon: CalendarClock },
-    { label: 'Uptime', href: `${base}/uptime`, icon: Activity }
+    { label: 'Uptime', href: `${base}/uptime`, icon: Activity },
+    ...(showValue ? [{ label: 'Client value', href: `${base}/value`, icon: IndianRupee }] : [])
   ];
 
   return (

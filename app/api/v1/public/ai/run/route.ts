@@ -15,6 +15,21 @@
  *
  * No paid fallback exists anywhere on this path: jobs queue behind MyJKKN's
  * own work (priority 500 vs 100) and run at ₹0 when the Max box is free.
+ *
+ * JICATE AI engine (2026-10-19): a task that is switched ON in this platform's
+ * own `ai_tasks` table runs on the JICATE engine instead (lib/ai-engine/engine.ts),
+ * drained by the JICATE Windows box. Same gates, same request, same poll
+ * envelope — an app cannot tell which engine answered. GET checks this
+ * platform's queue first and falls back to MyJKKN for any other job id.
+ *
+ * Media by link (2026-11-29, spotted plan PR-A): payload.media may list
+ * {url, kind: image|audio|video, mime?, bytes?}: https links on a host in the
+ * app's settings.ai.media_hosts, at most 6 (lib/ai-engine/media.ts). Only
+ * JICATE engine tasks take media; the drain downloads it (5 MB cap).
+ *
+ * spotted.reel_from_link (2026-11-29): payload.reel_url only, an instagram.com
+ * /reel/, /reels/ or /p/ link rebuilt from its shortcode, at most 30 a day
+ * across every app (429 daily_limit_reached). lib/ai-engine/reel-link.ts.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -25,6 +40,18 @@ import {
   createApiSuccessResponse
 } from '@/lib/middleware/api-key-auth';
 import { AI_TASK_KEYS } from '@/lib/ai/tasks';
+import { createAdminClient } from '@/lib/supabase/admin';
+import {
+  enqueueEngineJob,
+  getEngineTask,
+  readEngineResult
+} from '@/lib/ai-engine/engine';
+import {
+  enforceRateLimit,
+  AI_RUN_RATE_LIMIT
+} from '@/lib/middleware/rate-limit';
+import { checkMedia, mediaHostsFrom } from '@/lib/ai-engine/media';
+import { checkReelLinkJob, enqueueReelJob, REEL_LIMIT_MESSAGE, REEL_LINK_TASK } from '@/lib/ai-engine/reel-link';
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -32,6 +59,13 @@ const UUID_RE =
 interface AiSettings {
   enabled?: boolean;
   allowed_tasks?: string[];
+  /** Per-app override of the 30/min AI run limit (e.g. Plug the Leak: a whole class asks at once). */
+  runs_per_minute?: number;
+  /**
+   * Hosts this app's media links may point at (its OWN storage), matched
+   * exactly. Empty or missing = the app may send no media. lib/ai-engine/media.ts
+   */
+  media_hosts?: string[];
 }
 
 function engineConfig(): { base: string; key: string } | null {
@@ -73,14 +107,19 @@ export async function OPTIONS() {
 // ─── POST — enqueue a task ──────────────────────────────────────────────────
 
 export const POST = withApiKeyAuth(async (request: NextRequest, context) => {
-  const engine = engineConfig();
-  if (!engine) {
-    return createApiErrorResponse(
-      'AI_NOT_CONFIGURED',
-      'The AI door is not configured on the platform yet (missing engine URL/key).',
-      503
-    );
-  }
+  // Per-app throttle, before any body parsing or enqueue. GET polling is
+  // deliberately NOT limited: an SDK polls every few seconds while a job runs.
+  // An app may carry its own limit in settings.ai.runs_per_minute (1-1000).
+  const ai = await readAiSettings(context.application.id);
+  const perMinute =
+    Number.isInteger(ai.runs_per_minute) && ai.runs_per_minute! >= 1 && ai.runs_per_minute! <= 1000
+      ? ai.runs_per_minute!
+      : AI_RUN_RATE_LIMIT.applicationPerWindow;
+  const limited = await enforceRateLimit(context, 'ai:run', {
+    ...AI_RUN_RATE_LIMIT,
+    applicationPerWindow: perMinute
+  });
+  if (limited) return limited;
 
   let body: {
     task?: unknown;
@@ -102,8 +141,7 @@ export const POST = withApiKeyAuth(async (request: NextRequest, context) => {
     );
   }
 
-  // Gate 1+2: per-app AI switch + per-app task menu (fresh read, not cached)
-  const ai = await readAiSettings(context.application.id);
+  // Gate 1+2: per-app AI switch + per-app task menu (fresh read above, not cached)
   if (ai.enabled !== true) {
     return createApiErrorResponse(
       'ai_not_enabled',
@@ -112,7 +150,24 @@ export const POST = withApiKeyAuth(async (request: NextRequest, context) => {
     );
   }
   const allowed = Array.isArray(ai.allowed_tasks) ? ai.allowed_tasks : [];
-  if (!allowed.includes(task) || !AI_TASK_KEYS.includes(task)) {
+
+  // Which engine owns this task? A row in ai_tasks = the JICATE engine.
+  let engineTask: Awaited<ReturnType<typeof getEngineTask>> = null;
+  try {
+    engineTask = await getEngineTask(createAdminClient(), task);
+  } catch {
+    return createApiErrorResponse(
+      'AI_UNAVAILABLE',
+      'Could not reach the AI engine. Try again shortly.',
+      502
+    );
+  }
+
+  // A task the JICATE engine has but has switched OFF goes back to MyJKKN when
+  // MyJKKN serves it (the five tasks staged for the move); a JICATE-only task
+  // that is off (leak.coach) is refused below with task_switched_off.
+  const myjkknTask = AI_TASK_KEYS.includes(task);
+  if (!allowed.includes(task) || (!engineTask && !myjkknTask)) {
     return createApiErrorResponse(
       'task_not_permitted',
       `Task "${task}" is not in this app's approved menu. Approved: ${
@@ -130,6 +185,109 @@ export const POST = withApiKeyAuth(async (request: NextRequest, context) => {
     typeof body?.dedupe_key === 'string' && body.dedupe_key.length <= 200
       ? body.dedupe_key
       : undefined;
+
+  if (engineTask && !engineTask.enabled && !myjkknTask) {
+    return createApiErrorResponse(
+      'task_switched_off',
+      `Task "${task}" is switched off on the platform right now.`,
+      503
+    );
+  }
+
+  // spotted.reel_from_link: an Instagram link only, rebuilt from its shortcode,
+  // and at most REEL_FETCH_DAILY_CAP a day (lib/ai-engine/reel-link.ts).
+  let payloadIn = payload as Record<string, unknown>;
+  let dedupe = dedupeKey;
+  const isReel = task === REEL_LINK_TASK && engineTask?.enabled === true;
+  if (isReel) {
+    const reel = checkReelLinkJob(payloadIn, { dedupeKey });
+    if (!reel.ok) return createApiErrorResponse(reel.code, reel.message, reel.status);
+    payloadIn = reel.payload;
+    dedupe = reel.dedupeKey;
+  }
+
+  // Media by link (payload.media): https links on this app's own media hosts
+  // only. Checked here; the drain enforces the real 5 MB cap while it downloads.
+  const media = checkMedia(
+    payloadIn.media,
+    mediaHostsFrom(ai.media_hosts)
+  );
+  if (!media.ok) {
+    return createApiErrorResponse(
+      media.code,
+      media.message,
+      media.code === 'media_too_large' ? 413 : media.code === 'media_not_allowed' ? 403 : 400
+    );
+  }
+  if (media.media) {
+    if (!engineTask?.enabled) {
+      // MyJKKN's engine would receive the links as plain text.
+      return createApiErrorResponse(
+        'media_not_supported',
+        `Task "${task}" does not take media.`,
+        400
+      );
+    }
+    payloadIn.media = media.media;
+  }
+
+  // ── JICATE engine path (task switched ON there) ──
+  if (engineTask?.enabled) {
+    try {
+      const app = {
+        applicationId: context.application.id,
+        appSlug: context.application.slug,
+        organizationId: context.application.organization_id,
+        payload: payloadIn
+      };
+      const out = isReel
+        ? await enqueueReelJob(createAdminClient(), { ...app, dedupeKey: dedupe! })
+        : await enqueueEngineJob(createAdminClient(), { ...app, jobType: task, dedupeKey: dedupe });
+      if (!out.ok && out.error === 'daily_limit_reached') {
+        return createApiErrorResponse('daily_limit_reached', REEL_LIMIT_MESSAGE, 429);
+      }
+      if (!out.ok && out.error === 'cap_unavailable') {
+        return createApiErrorResponse('AI_UNAVAILABLE', 'The daily reel limit cannot be checked yet. Try again later.', 503);
+      }
+      if (out.ok) {
+        return createApiSuccessResponse(
+          { job_id: out.job_id, status: 'queued', retry_after: out.interactive ? 3 : 30 },
+          202
+        );
+      }
+      if (out.error === 'payload_too_large') {
+        return createApiErrorResponse(
+          'payload_too_large',
+          `payload is larger than this task allows (${out.max_bytes} bytes).`,
+          413
+        );
+      }
+      if (out.error === 'task_switched_off') {
+        return createApiErrorResponse(
+          'task_switched_off',
+          `Task "${task}" is switched off on the platform right now.`,
+          503
+        );
+      }
+      return createApiErrorResponse('task_not_permitted', `Task "${task}" is not available.`, 403);
+    } catch {
+      return createApiErrorResponse(
+        'AI_UNAVAILABLE',
+        'Could not reach the AI engine. Try again shortly.',
+        502
+      );
+    }
+  }
+
+  // ── MyJKKN engine path (unchanged) ──
+  const engine = engineConfig();
+  if (!engine) {
+    return createApiErrorResponse(
+      'AI_NOT_CONFIGURED',
+      'The AI door is not configured on the platform yet (missing engine URL/key).',
+      503
+    );
+  }
 
   try {
     const upstream = await fetch(`${engine.base}/api/b2a/ai/run`, {
@@ -176,6 +334,39 @@ export const POST = withApiKeyAuth(async (request: NextRequest, context) => {
 // ─── GET — poll status/result ───────────────────────────────────────────────
 
 export const GET = withApiKeyAuth(async (request: NextRequest, context) => {
+  const jobId = new URL(request.url).searchParams.get('job_id') ?? '';
+  if (!UUID_RE.test(jobId)) {
+    return createApiErrorResponse('BAD_REQUEST', 'job_id (uuid) is required.', 400);
+  }
+
+  // ── JICATE engine first: same envelope MyJKKN returns ──
+  try {
+    const row = await readEngineResult(createAdminClient(), jobId, context.application.slug);
+    if (row) {
+      const done = row.status === 'done' || row.status === 'error';
+      return createApiSuccessResponse(
+        {
+          job_id: jobId,
+          status: row.status,
+          ...(row.status === 'done' ? { result: row.result ?? null } : {}),
+          ...(row.status === 'error' ? { error: row.error ?? 'job failed' } : {}),
+          ...(done ? {} : { retry_after: row.interactive ? 3 : 30 }),
+          requested_at: row.requested_at,
+          completed_at: row.completed_at ?? null
+        },
+        200
+      );
+    }
+  } catch {
+    // Not a fall-through: MyJKKN would answer "no such job" for a JICATE job.
+    return createApiErrorResponse(
+      'AI_UNAVAILABLE',
+      'Could not read the job right now. Try again shortly.',
+      502
+    );
+  }
+
+  // ── MyJKKN engine (unchanged) ──
   const engine = engineConfig();
   if (!engine) {
     return createApiErrorResponse(
@@ -183,11 +374,6 @@ export const GET = withApiKeyAuth(async (request: NextRequest, context) => {
       'The AI door is not configured on the platform yet (missing engine URL/key).',
       503
     );
-  }
-
-  const jobId = new URL(request.url).searchParams.get('job_id') ?? '';
-  if (!UUID_RE.test(jobId)) {
-    return createApiErrorResponse('BAD_REQUEST', 'job_id (uuid) is required.', 400);
   }
 
   try {

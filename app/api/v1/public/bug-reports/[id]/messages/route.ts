@@ -6,10 +6,15 @@ import {
   corsPreflightResponse,
 } from '@/lib/middleware/api-key-auth';
 import { withServerKeyAuth } from '@/lib/middleware/server-key-auth';
+import { pausedForSecurityFix } from '@/lib/middleware/reporter-routes-paused';
 import {
   getBugPortalConfig,
   normalizeReporterEmail,
 } from '@/lib/services/bug-portal/config';
+import {
+  enforceRateLimit,
+  REPORTER_WRITE_RATE_LIMIT,
+} from '@/lib/middleware/rate-limit';
 import { enqueueWebhook } from '@/lib/webhooks/events';
 import type {
   SendBugReportMessageRequest,
@@ -59,7 +64,7 @@ async function findScopedBug(
  * Internal notes are excluded. This endpoint did not previously exist — the
  * thread was only reachable embedded in GET /:id.
  */
-export const GET = withServerKeyAuth(
+export const GET = pausedForSecurityFix(withServerKeyAuth(
   async (
     request: NextRequest,
     context: ApiRequestContext,
@@ -124,7 +129,7 @@ export const GET = withServerKeyAuth(
       );
     }
   }
-);
+));
 
 /**
  * POST /api/v1/public/bug-reports/:id/messages
@@ -134,13 +139,20 @@ export const GET = withServerKeyAuth(
  * reporter notes on. Requires `reporter_email` matching the bug's reporter, so
  * one user of an app cannot post as another.
  */
-export const POST = withServerKeyAuth(
+export const POST = pausedForSecurityFix(withServerKeyAuth(
   async (
     request: NextRequest,
     context: ApiRequestContext,
     routeContext?: { params: Promise<Record<string, string>> }
   ) => {
     try {
+      const limited = await enforceRateLimit(
+        context,
+        'bug-reports:message',
+        REPORTER_WRITE_RATE_LIMIT
+      );
+      if (limited) return limited;
+
       const { id: bugReportId } = await routeContext!.params;
       const body = (await request.json()) as SendBugReportMessageRequest & {
         reporter_email?: string;
@@ -292,7 +304,7 @@ export const POST = withServerKeyAuth(
       );
     }
   }
-);
+));
 
 export async function OPTIONS() {
   return corsPreflightResponse();
