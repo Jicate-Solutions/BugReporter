@@ -397,6 +397,10 @@ How it behaves:
   message "Your organization has disabled Claude subscription access for
   Claude Code" (logged refused=limit, refused=auth, refused=org).
 - Each account is tried at most once per run; then the box's own sign-in once.
+  EXCEPTION (since 2026-12-16): a run makes 6 tries in all. If 6 or more
+  accounts are full and none is marked full or was refused in the last 30 min,
+  all 6 go on them and the own sign-in is not tried. Follow-up: keep the last
+  try for the own sign-in.
 - The Tower remembers a refusal for 30 minutes for every lane, so later jobs do
   not each spend a failed run on the same account. Order: priority list under
   100% (fresh readings first), then accounts at 100% (used to the real limit).
@@ -415,8 +419,9 @@ Risks to know:
   minutes. Until 2026-12-16 a lane was handed at most 3 distinct accounts per
   rolling hour. The Director removed that limit on 2026-12-16, with this risk
   stated, after three full accounts used up the hour and a refilled account was
-  refused. If a leak is suspected: revoke the token, then replace every stored
-  account key.
+  refused. If a leak is suspected: revoke the token, sign every stored
+  account out at claude.ai (a key already fetched works until then), then store
+  fresh keys.
 - What still limits a holder: refused= is accepted only for an account handed to
   THAT lane in the last 30 minutes (else 400 REFUSED_NOT_HANDED); 120 asks per
   minute and 60 rolls per 10 minutes; every handout is logged on AI Routines;

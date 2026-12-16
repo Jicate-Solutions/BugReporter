@@ -43,8 +43,9 @@
  *   120 requests / minute. Box 1 runs ~14 drains; a short Claude run takes
  *   ~20 s, so 14 × 3 = 42 asks a minute at the very busiest, plus rolls.
  *   60 requests carrying refused= / 10 minutes. When an account runs out, all
- *   14 drains roll at once: 14 per account, 3 accounts = 42 at most; the
- *   30-minute memory stops the next jobs from rolling again.
+ *   14 drains roll at once: 14 per account, so 4 accounts filling together
+ *   = 56 fit and 5 = 70 do not: the extra runs get 429 RATE_LIMITED and use the
+ *   box's own sign-in. The 30-minute memory stops the next jobs from rolling again.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
