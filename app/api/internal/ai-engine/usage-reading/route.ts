@@ -31,6 +31,12 @@
  * 400 bad reading · 404 no account with that label (never created here)
  * 422 the reading is older than 20 minutes, or from the future
  *
+ * A well shaped subscription part also says which account the Mac is signed in
+ * to right now (the Mac sends it for that one only). That is remembered in
+ * ai_mac_signin for the "computers now" line of the accounts card: the label
+ * and the time, nothing else. On a 404 it is remembered as "an account not
+ * here". A failure there never changes the answer.
+ *
  * See lib/ai-engine/mac-usage.ts for what is written and why.
  *
  * A limit mark on the account (lib/ai-engine/account-limit.ts) is kept: a
@@ -46,7 +52,8 @@ import {
   macReadingRow,
   macReadingSchema,
   macSubscriptionOnlySchema,
-  macSubscriptionSchema
+  macSubscriptionSchema,
+  recordMacSignIn
 } from '@/lib/ai-engine/mac-usage';
 import { recordReadingHistory } from '@/lib/ai-engine/account-pace';
 import { guardReading } from '@/lib/ai-engine/account-limit';
@@ -97,12 +104,17 @@ export async function POST(request: NextRequest) {
     console.error('[ai-engine/usage-reading] read failed:', readError.message);
     return fail('READ_FAILED', 'Could not read the account.', 500);
   }
-  if (!current) return fail('NOT_FOUND', 'No Control Tower account with that label.', 404);
+  if (!current) {
+    // Signed in to an account the Tower does not have: the Mac is on none of the accounts here.
+    if (subscription) await recordMacSignIn(admin, auth.runner, null, Date.now());
+    return fail('NOT_FOUND', 'No Control Tower account with that label.', 404);
+  }
 
   // The account exists, so every answer from here also brings its subscription fields up to date.
   // That runs AFTER the reading is settled, so it can never get in the way of the guard below.
   const done = async (status: 'stored' | 'kept_newer' | 'subscription_only' | 'subscription_dropped') => {
     await fillSubscriptionFromMac(admin, label, subscription, Date.now());
+    if (subscription) await recordMacSignIn(admin, auth.runner, label, Date.now());
     return NextResponse.json({ status }, { status: 200 });
   };
 
