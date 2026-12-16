@@ -79,7 +79,8 @@ Install (after the PR is merged and live; only on the Director's yes):
          relative ./ path: Read(./**), Grep(./**). A bare "Read" or an absolute
          path like Read(C:/...) gets NO key: it can reach the lane-token file;
      and none of: --dangerously-skip-permissions, --permission-prompt-tool,
-     --add-dir, --mcp-config, --plugin-dir, --plugin-url, an
+     --add-dir, --mcp-config (except the exact value {"mcpServers":{}}, once:
+     no servers at all), --plugin-dir, --plugin-url, an
      option the shim does not know, or an option value starting with "-"
      (a flag hidden as a value). Anything after "--" is prompt text, not
      options, with two exceptions that get NO key: a settings option there
@@ -103,7 +104,8 @@ Install (after the PR is merged and live; only on the Director's yes):
        every "allow" rule passes the same check as an --allowedTools rule
          (read-only tool, file tools scoped to ./, no ".."), one rule per
          string; every "deny" rule is a plain tool rule, Bash or Read(C:/...)
-         (deny only narrows, so any tool name is fine); "defaultMode" is
+         (deny only narrows, so any tool name is fine), or exactly mcp__*
+         (every MCP tool; no other wildcard is taken); "defaultMode" is
          dontAsk, default or plan;
        a key written twice, a "__proto__" / "constructor" / "prototype" key,
          or a list entry that is not text gets NO key;
@@ -123,10 +125,58 @@ Install (after the PR is merged and live; only on the Director's yes):
        --settings {"permissions":{"allow":["Read(./**)"],"deny":["Bash","Write","Edit","WebFetch","WebSearch","Task","Glob","Grep","Read(//c/Users/**)","Read(C:/Users/**)","Read(//c/jicate-ai/**)","Read(C:/jicate-ai/**)","Read(~/**)"],"defaultMode":"dontAsk"}}
        --permission-mode dontAsk --tools Read --allowedTools Read(./**)
        --strict-mcp-config --disable-slash-commands
-     Any other run (Bash, PowerShell, WebFetch, WebSearch, Edit, Write, Task,
-     mcp__*, a missing piece) runs on the box's own sign-in, logged
+     WEB-ONLY RUNS (research-drain stage A, Dec 2026). One exception, with its
+     own closed rule: a run whose --tools is WebSearch and / or WebFetch and
+     NOTHING else may hold a key. It may carry only the options research-drain
+     uses, each once: -p, --no-session-persistence, --model, --output-format,
+     --verbose, --append-system-prompt, --setting-sources project,
+     --permission-mode dontAsk, --strict-mcp-config, --disable-slash-commands,
+     --mcp-config {"mcpServers":{}}, --tools, --allowedTools, and --settings in
+     the strict shape with defaultMode dontAsk, only loaded web tools in
+     "allow", and ALL of these in "deny": Bash, Read, Write, Edit,
+     NotebookEdit, Task, Glob, Grep, mcp__*, and WebFetch(domain:...) for
+     localhost, 127.0.0.1, 0.0.0.0, [::1], 169.254.169.254,
+     metadata.google.internal, *.local, *.lan, *.internal, *.home.arpa,
+     *.localhost, 127.*.*.*, 10.*.*.*, 192.168.*.*, 169.254.*.*, 172.16.*.*
+     up to 172.31.*.* (16 rules), [::], [::ffff:*:*], claude.ai and
+     *.claudeusercontent.com (44 rules in all). A prompt argument, "--", any
+     other option or any other tool beside the web ones: NO key, logged "fence: no Tower key (web-only run:
+     ...)" or one of the older reasons.
+       What is left: such a run reads outside pages while claude holds a key.
+       The model is not shown the key and has no tool that reads it, but a
+       page can steer what the run writes back and which addresses it
+       fetches, so whatever is in the PROMPT can leave the box.
+       The address rules were tried one by one with claude 2.1.347 on the Mac
+       (15 Dec 2026). Each range needs one "*" per number: "10.*" and
+       "192.168.*" blocked nothing. Decimal, hex, octal and short spellings
+       (https://2130706434, 0x7f.0.0.2, 127.2) are turned into the plain
+       address before the rule is checked, so they are blocked too. Wildcards
+       in these rules need claude 2.1.172 or later: check the box's version.
+       STILL REACHABLE: a public NAME that points at a private address. With
+       every rule in place claude still tried to connect to 127.0.0.1 through
+       such a name. Only a Windows firewall rule on the box closes that.
+       IPv6 private ranges fc00::/7 and fe80::/10: one "*" stands for one part
+       between colons and "::" must be written where it falls, so they would
+       need a rule for each way of writing them (about 130). Not required.
+       IPv4-mapped addresses need one rule, [::ffff:*:*]. claude itself refused every IPv6 address
+       tried ("hostnames without a dot"); that is claude's choice, not ours,
+       and a later version could change it.
+       research-drain as it was live on 15 Dec 2026 lacks 24 of these rules: its
+       stage A gets no key until its next version is installed (its no-tools
+       stage B does). Its time limit also throws away output the shim is still
+       holding, so a stage A stopped at 25 minutes loses its partial notes.
+       BEFORE pointing research-drain at <SHIM>: run one probe job on the box
+       and read the "system"/"init" line of the stream: "tools" must list only
+       WebSearch and WebFetch. A claude.ai sign-in can make claude read pages
+       through its own "web-fetch" agent (the Agent tool); the Task deny rule
+       removes that tool, which was seen on the Mac with a dummy key only.
+       Any other tool in the list: stop. WebSearch alone: the run is safe but
+       cannot open pages (claude withholds WebFetch when it cannot load the
+       account's policy, or may expect the removed agent to do it).
+     Any other run (Bash, PowerShell, Edit, Write, Task, mcp__*, a web tool
+     beside any other tool, a missing piece) runs on the box's own sign-in, logged
      "fence: no Tower key (<reason>)". So a prompt-injected job that can shell
-     out, reach the web, plant settings or read outside its folder never holds
+     out, plant settings or read outside its folder never holds
      an account key IN ITS ENVIRONMENT. A drain logging "fence: ..." needs its
      fence fixed in MyJKKN before it can use the Tower's accounts.
      The shim also refuses a key when maxlane-biometric.env sits inside the
@@ -396,6 +446,8 @@ How it behaves:
   (non-zero exit or is_error) with a limit message, a bad-key message, or the
   message "Your organization has disabled Claude subscription access for
   Claude Code" (logged refused=limit, refused=auth, refused=org).
+  Text a tool brought in (stream-json lines of type "user", such as a web page
+  that says "usage limit reached") never counts.
 - Each account is tried at most once per run; then the box's own sign-in once.
   EXCEPTION (since 2026-12-16): a run makes 6 tries in all. If 6 or more
   accounts are full and none is marked full or was refused in the last 30 min,
