@@ -212,7 +212,7 @@ export class RunError extends Error {
 const RATE_LIMIT_RE = /rate.?limit|usage limit|hit your [a-z0-9 -]{0,20}limit|reached your [a-z0-9 -]{0,20}limit|too many requests|\b429\b|overloaded/i;
 // Claude's words for a PLAN limit only (the Tower's own list, lib/ai-engine/account-limit.ts):
 // "overloaded", a bare 429 or "too many requests" is a hiccup, never reported.
-export const PLAN_LIMIT_RE = /usage limit|hit your [a-z0-9 -]{0,20}limit|reached your [a-z0-9 -]{0,20}limit|limit reached|(?:weekly|session|5-hour) limit\W{0,3}resets/i;
+export const PLAN_LIMIT_RE = /usage limit|(?:hit|reached) your (?![a-z0-9 -]{0,20}\b(?:context|turns?|tokens?)\b)[a-z0-9 -]{0,20}limit|(?:weekly|session|5-hour) limit(?: reached|\W{0,3}resets)|limit reached\|\d{10}\b/i;
 export const LIMIT_REPORT_TIMEOUT_MS = 5_000;
 const AUTH_FAIL_RE = /failed to authenticate|oauth access token|invalid api key|not logged in|\b401\b/i;
 // Short reason for the log when an account is skipped: the error's first 160

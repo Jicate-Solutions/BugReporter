@@ -1279,6 +1279,40 @@ describe('refusalOf (which failed runs count as the account refused)', async () 
       expect(run([page, LIMIT])).toBe('limit');
     }
   });
+  it('a limit is reported only from stderr or the failed result line, in plan-limit words (review of #118)', async () => {
+    const { limitReportText, PLAN_LIMIT_RE } = await import('../windows/jicate-ai-engine/claude-acct.mjs');
+    const reports = (lines: object[], stderr = '') =>
+      PLAN_LIMIT_RE.test(limitReportText({ code: 1, stderr: Buffer.from(stderr), stdout: Buffer.from(lines.map((l) => JSON.stringify(l)).join('\n')) }));
+    const result = (words: string) => ({ type: 'result', is_error: true, result: words });
+    const says = (words: string) => ({ type: 'assistant', message: { content: [{ type: 'text', text: words }] } });
+    for (const words of ['Context limit reached', 'Maximum turns limit reached', 'You have reached your context limit', 'You hit your turn limit', 'API Error: 429', 'overloaded']) {
+      expect(reports([result(words)]), words).toBe(false);
+      expect(reports([], words), words).toBe(false);
+    }
+    expect(reports([says('The page says: usage limit reached')])).toBe(false); // crashed, no result line
+    expect(reports([says('The page says: usage limit reached'), result('Context limit reached')])).toBe(false);
+    for (const words of [
+      "You've hit your limit · resets 3pm",
+      "You've hit your weekly limit · resets Nov 18, 5:30am",
+      "You've reached your Fable limit. Switch to another model",
+      'Session limit reached ∙ resets 3pm',
+      '5-hour limit reached ∙ resets 3pm',
+      'Claude AI usage limit reached|1763200000',
+      'Limit reached|1763200000'
+    ]) {
+      expect(reports([result(words)]), words).toBe(true);
+      expect(reports([], words), words).toBe(true);
+      expect(reports([says('x'), result(words)]), words).toBe(true);
+    }
+    expect(reports([[says('x'), result("You've hit your limit")]])).toBe(true); // one JSON array
+  });
+  it('the Tower, the picker and the Box 2 worker hold the same plan-limit list', async () => {
+    const { readFileSync } = await import('node:fs');
+    const lists = ['lib/ai-engine/account-limit.ts', 'windows/jicate-ai-engine/claude-acct.mjs', 'windows/jicate-ai-engine/jicate-ai-drain.mjs']
+      .map((f) => /PLAN_LIMIT_RE =\s*(\/.+\/i);/.exec(readFileSync(f, 'utf8'))?.[1]);
+    expect(lists[0]).toBeTruthy();
+    expect(new Set(lists).size).toBe(1);
+  });
   it('an unrelated failure is not a refusal', () => {
     expect(failed('max turns reached')).toBe(null);
   });

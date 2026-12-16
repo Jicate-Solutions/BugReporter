@@ -232,10 +232,11 @@ export function resetFromReading(row: ReadingRow | null | undefined, now: number
 /**
  * Claude's own words for a PLAN limit (not "overloaded" or a bare 429). The
  * same wording the lanes match (windows/jicate-ai-engine/claude-acct.mjs,
- * LIMIT_RE) without the generic rate-limit words.
+ * PLAN_LIMIT_RE). "Context limit reached" or "maximum turns limit reached" is
+ * about one long run, never the account, so a bare "limit reached" is not here.
  */
 const PLAN_LIMIT_RE =
-  /usage limit|hit your [a-z0-9 -]{0,20}limit|reached your [a-z0-9 -]{0,20}limit|limit reached|(?:weekly|session|5-hour) limit\W{0,3}resets/i;
+  /usage limit|(?:hit|reached) your (?![a-z0-9 -]{0,20}\b(?:context|turns?|tokens?)\b)[a-z0-9 -]{0,20}limit|(?:weekly|session|5-hour) limit(?: reached|\W{0,3}resets)|limit reached\|\d{10}\b/i;
 
 /** True only for Claude's plan-limit wording; false for "overloaded", a bare 429 or "too many requests". */
 export function isPlanLimit(error: string | null | undefined): boolean {

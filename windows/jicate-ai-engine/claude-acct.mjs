@@ -78,8 +78,10 @@ const MAX_ATTEMPTS = 6;
 export const LIMIT_RE = /rate.?limit|usage limit|hit your [a-z0-9 -]{0,20}limit|reached your [a-z0-9 -]{0,20}limit|limit reached|(?:weekly|session|5-hour) limit\W{0,3}resets|too many requests|\b429\b/i;
 // Of those, Claude's words for a PLAN limit only (the Tower's own list,
 // lib/ai-engine/account-limit.ts). Only these are reported to the Tower's
-// account-limit route: a bare 429 or "too many requests" is a hiccup.
-export const PLAN_LIMIT_RE = /usage limit|hit your [a-z0-9 -]{0,20}limit|reached your [a-z0-9 -]{0,20}limit|limit reached|(?:weekly|session|5-hour) limit\W{0,3}resets/i;
+// account-limit route: a bare 429 or "too many requests" is a hiccup, and
+// "context limit reached" or "maximum turns limit reached" is about one long run,
+// never the account. Keep the three copies of this list the same (a test checks).
+export const PLAN_LIMIT_RE = /usage limit|(?:hit|reached) your (?![a-z0-9 -]{0,20}\b(?:context|turns?|tokens?)\b)[a-z0-9 -]{0,20}limit|(?:weekly|session|5-hour) limit(?: reached|\W{0,3}resets)|limit reached\|\d{10}\b/i;
 export const LIMIT_REPORT_TIMEOUT_MS = 5_000;
 export const AUTH_RE = /failed to authenticate|oauth access token|invalid api key|not logged in|\b401\b/i;
 // "Your organization has disabled Claude subscription access for Claude Code": the account
@@ -860,6 +862,25 @@ export function failureText(run) {
 }
 
 /**
+ * The text a limit REPORT may rest on: stderr and the failed result line's own
+ * words, nothing else. Narrower than failureText on purpose: a wrong roll costs
+ * one run, a wrong report benches a good account for every box. So an assistant
+ * line ("The page says: usage limit reached") or plain text output never counts.
+ */
+export function limitReportText(run) {
+  const words = [run.stderr.toString('utf8')];
+  for (const line of run.stdout.toString('utf8').split(/\r?\n/)) {
+    if (!line.includes('is_error')) continue;
+    let parsed;
+    try { parsed = JSON.parse(line); } catch { continue; }
+    for (const d of Array.isArray(parsed) ? parsed : [parsed]) {
+      if (d?.type === 'result' && d.is_error === true && typeof d.result === 'string') words.push(d.result);
+    }
+  }
+  return words.join('\n');
+}
+
+/**
  * Tell the Tower that Claude refused `label` (an account it handed this lane)
  * for its PLAN limit, so "auto" moves every box off it at once
  * (POST /api/internal/ai-engine/account-limit, the lane token). Waits at most
@@ -1005,7 +1026,7 @@ async function main() {
     const why = refusalOf(last);
     log(`attempt=${attempt} account=${label} exit=${last.code}${why ? ` refused=${why}` : ''}`);
     if (!why || label === 'own-sign-in' || input === null) break;
-    if (why === 'limit') await reportLimit(cfg, label, failureText(last));
+    if (why === 'limit') await reportLimit(cfg, label, limitReportText(last));
     refused.push(label);
   }
 
