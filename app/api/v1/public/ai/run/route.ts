@@ -32,6 +32,7 @@
  * across every app (429 daily_limit_reached). lib/ai-engine/reel-link.ts.
  */
 
+import { createHash } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import {
@@ -73,6 +74,14 @@ function engineConfig(): { base: string; key: string } | null {
   const key = process.env.MYJKKN_AI_KEY;
   if (!base || !key) return null;
   return { base: base.replace(/\/+$/, ''), key };
+}
+
+/**
+ * The stored dedupe key for a caller's dedupe_key: the same key AND the same
+ * payload share one running job; a different payload is always its own job.
+ */
+function boundDedupeKey(key: string, payload: Record<string, unknown>): string {
+  return createHash('sha256').update(JSON.stringify([key, payload])).digest('hex');
 }
 
 /** Fresh read of the app's AI settings (middleware context doesn't carry settings). */
@@ -233,6 +242,7 @@ export const POST = withApiKeyAuth(async (request: NextRequest, context) => {
 
   // ── JICATE engine path (task switched ON there) ──
   if (engineTask?.enabled) {
+    if (dedupeKey !== undefined) dedupe = boundDedupeKey(dedupeKey, payloadIn);
     try {
       const app = {
         applicationId: context.application.id,

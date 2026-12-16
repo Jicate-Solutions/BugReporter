@@ -54,7 +54,7 @@ export interface RunAiTaskOptions {
   task: string;
   /** The task's input object (sent as `payload`). */
   payload?: Record<string, unknown>;
-  /** Optional: the platform returns the same job for a repeated key. */
+  /** Optional: the platform returns the running job for a repeated key and payload. */
   dedupe_key?: string;
   /** The app's Bug Reporter API key. */
   apiKey: string;
