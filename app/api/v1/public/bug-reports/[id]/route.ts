@@ -1,11 +1,11 @@
 import { NextRequest } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import {
-  withApiKeyAuth,
   createApiErrorResponse,
   createApiSuccessResponse,
   corsPreflightResponse,
 } from '@/lib/middleware/api-key-auth';
+import { withServerKeyAuth } from '@/lib/middleware/server-key-auth';
 import { pausedForSecurityFix } from '@/lib/middleware/reporter-routes-paused';
 import {
   getBugPortalConfig,
@@ -51,7 +51,7 @@ function serviceClient() {
  * - reporter_email: REQUIRED
  * - include_messages: include the thread (default true)
  */
-export const GET = pausedForSecurityFix(withApiKeyAuth(
+export const GET = pausedForSecurityFix(withServerKeyAuth(
   async (
     request: NextRequest,
     context: ApiRequestContext,
@@ -156,7 +156,7 @@ export const GET = pausedForSecurityFix(withApiKeyAuth(
  * Request body:
  * - resolution_notes: the note to append
  */
-export const PATCH = pausedForSecurityFix(withApiKeyAuth(
+export const PATCH = pausedForSecurityFix(withServerKeyAuth(
   async (
     request: NextRequest,
     context: ApiRequestContext,

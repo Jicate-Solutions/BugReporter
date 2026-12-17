@@ -1,11 +1,11 @@
 import { NextRequest } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import {
-  withApiKeyAuth,
   createApiErrorResponse,
   createApiSuccessResponse,
   corsPreflightResponse,
 } from '@/lib/middleware/api-key-auth';
+import { withServerKeyAuth } from '@/lib/middleware/server-key-auth';
 import { pausedForSecurityFix } from '@/lib/middleware/reporter-routes-paused';
 import {
   getBugPortalConfig,
@@ -64,7 +64,7 @@ async function findScopedBug(
  * Internal notes are excluded. This endpoint did not previously exist — the
  * thread was only reachable embedded in GET /:id.
  */
-export const GET = pausedForSecurityFix(withApiKeyAuth(
+export const GET = pausedForSecurityFix(withServerKeyAuth(
   async (
     request: NextRequest,
     context: ApiRequestContext,
@@ -139,7 +139,7 @@ export const GET = pausedForSecurityFix(withApiKeyAuth(
  * reporter notes on. Requires `reporter_email` matching the bug's reporter, so
  * one user of an app cannot post as another.
  */
-export const POST = pausedForSecurityFix(withApiKeyAuth(
+export const POST = pausedForSecurityFix(withServerKeyAuth(
   async (
     request: NextRequest,
     context: ApiRequestContext,
