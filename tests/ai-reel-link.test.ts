@@ -125,6 +125,8 @@ const door = vi.hoisted(() => ({
   today: 0
 }));
 
+// The server-key rule is tested in ai-door-server-key.test.ts; off here.
+vi.mock('@/lib/ai/ai-door-server-key', () => ({ aiDoorServerKeyRefusal: async () => null }));
 vi.mock('@/lib/middleware/api-key-auth', async (orig) => {
   const real = await orig<typeof import('@/lib/middleware/api-key-auth')>();
   return {
