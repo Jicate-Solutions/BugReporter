@@ -11,6 +11,14 @@ reads caption + voice-over + frames and lists the places, in
 spotted.reel_places' shape plus `name_conflicts` (e.g. heard "Butterbomb",
 written "Ba Da Bom").
 
+Each place also carries `instagram_handle` and `profile_pic_jpeg_base64` (asked
+by Maghimma, 25 Dec 2026), both null when unknown. The handle is one the reel
+tags, is shared with, or writes in its caption, and only when Claude is sure it
+is the place's own account; the drain refuses any other handle. The picture
+comes only with a tagged or shared account. Both come from the page that is
+fetched anyway; the picture itself is one small file from Instagram's CDN.
+Undo: put the previous `reel_fetch.py` and drain back.
+
 ## Limits (where each is enforced)
 
 | Limit | Where |
@@ -24,6 +32,7 @@ written "Ba Da Bom").
 | Time: fetch 150 s, voice-over 180 s, Claude the rest of 600 s | drain |
 | A Claude limit hit is NOT refunded for this task (each try fetches again), so one reel costs at most 3 fetches | drain |
 | Cover sent back: the chosen frame's 360 px copy, at most 100 KB, dropped if the answer would pass 190,000 characters | drain |
+| Profile pictures: at most 10 a reel, 40 KB each, JPEG only, same CDN hosts, no redirects, 10 s for all of them together (after that, handles without pictures); dropped if the answer would pass 190,000 characters | reel_fetch.py + drain |
 | yt-dlp prints nothing (silent logger); the drain logs counts and short codes only, never the link or the caption | reel_fetch.py + drain |
 | Temp files: one per-job folder, deleted in a `finally`; the video is deleted as soon as frames and sound are cut | drain + reel_fetch.py |
 | Can't fetch (login wall, private, removed, too long, too big, crash) = answer `{fetched:false, reason:"please upload this reel", detail}`, no retry | drain |
