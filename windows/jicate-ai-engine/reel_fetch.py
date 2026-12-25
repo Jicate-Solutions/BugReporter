@@ -48,8 +48,8 @@ import json
 import os
 import re
 import sys
+import threading
 import wave
-from urllib.parse import urlsplit
 
 EXIT_BAD_INPUT = 3
 
@@ -69,11 +69,15 @@ CAPTION_MAX = 4000
 SOCKET_TIMEOUT_S = 20
 # Instagram serves reel files from its own CDN; refuse anything else.
 MEDIA_HOST_SUFFIXES = (".cdninstagram.com", ".fbcdn.net")
+# Read on the link exactly as given: a parser would drop a tab or keep a %2f or
+# a backslash in the host. No user@, no port but 443.
+MEDIA_LINK_RE = re.compile(r"https://([A-Za-z0-9.-]+)(?::443)?(?:[/?#]|\Z)")
 ACCOUNTS_MAX = 20          # tagged and mentioned accounts handed on
 PICS_MAX = 10              # profile pictures fetched per reel
 PIC_MAX_BYTES = 40 * 1024  # they are about 150 px, a few KB each
 PIC_TIMEOUT_S = 5
-HANDLE_RE = re.compile(r"^[A-Za-z0-9._]{1,30}$")
+PICS_TOTAL_S = 10          # all pictures together; after that, handles without pictures
+HANDLE_RE = re.compile(r"[A-Za-z0-9._]{1,30}")  # use with fullmatch
 MENTION_RE = re.compile(r"(?<![A-Za-z0-9._@])@([A-Za-z0-9_](?:[A-Za-z0-9._]{0,28}[A-Za-z0-9_])?)")
 
 
@@ -106,12 +110,8 @@ def reel_url(inp):
 
 def host_ok(url):
     """True when a media link is https on Instagram's own CDN."""
-    try:
-        p = urlsplit(url)
-    except ValueError:
-        return False
-    host = (p.hostname or "").lower()
-    return p.scheme == "https" and p.port in (None, 443) and not p.username and host.endswith(MEDIA_HOST_SUFFIXES)
+    m = MEDIA_LINK_RE.match(url)
+    return bool(m) and m.group(1).lower().endswith(MEDIA_HOST_SUFFIXES)
 
 
 def detail_for(message):
@@ -208,7 +208,7 @@ def tagged_accounts(product):
     out = []
     for u in users:
         handle = u.get("username") if isinstance(u, dict) else None
-        if not isinstance(handle, str) or not HANDLE_RE.match(handle):
+        if not isinstance(handle, str) or not HANDLE_RE.fullmatch(handle):
             continue
         name, pic = u.get("full_name"), u.get("profile_pic_url")
         out.append({"handle": handle, "name": name[:100] if isinstance(name, str) and name else None,
@@ -331,6 +331,32 @@ def fetch_picture(url, path):
     with open(path, "wb") as fh:
         fh.write(data)
     return True
+
+
+def fetch_pictures(urls, out_dir, picture=fetch_picture, total_s=PICS_TOTAL_S):
+    """
+    {url number: path} for the pictures saved within total_s, all together. They
+    run in a side thread that is left behind when the time is up, so nothing
+    slow (name lookup, connecting, a file that trickles in) can hold the reel.
+    """
+    saved, stop = {}, threading.Event()
+
+    def work():
+        for i, url in enumerate(urls):
+            if stop.is_set():
+                return
+            path = os.path.join(out_dir, f"account-{i}.jpg")
+            try:
+                if picture(url, path):
+                    saved[i] = path
+            except Exception:  # noqa: BLE001 - no picture is fine, the handle still counts
+                pass
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(total_s)
+    stop.set()
+    return dict(saved)
 
 
 def ydl_download(info, format_id, out_dir, name):
@@ -547,14 +573,11 @@ def run(inp, out_dir, deps=None):
             pass
     caption = info.get("description")
     caption = caption[:CAPTION_MAX] if isinstance(caption, str) and caption.strip() else None
-    accounts, tries = [], 0
-    for a in list_accounts(info.get("tagged_accounts"), caption):
-        pic = None
-        if a["pic_url"] and tries < PICS_MAX:
-            path = os.path.join(out_dir, f"account-{tries}.jpg")
-            tries += 1
-            pic = path if d["picture"](a["pic_url"], path) else None
-        accounts.append({"handle": a["handle"], "name": a["name"], "source": a["source"], "pic": pic})
+    listed = list_accounts(info.get("tagged_accounts"), caption)
+    with_pic = [a for a in listed if a["pic_url"]][:PICS_MAX]
+    saved = fetch_pictures([a["pic_url"] for a in with_pic], out_dir, d["picture"])
+    pics = {a["handle"]: saved.get(i) for i, a in enumerate(with_pic)}
+    accounts = [{"handle": a["handle"], "name": a["name"], "source": a["source"], "pic": pics.get(a["handle"])} for a in listed]
     uploader = info.get("channel") or info.get("uploader_id") or info.get("uploader")
     return {
         "fetched": True,

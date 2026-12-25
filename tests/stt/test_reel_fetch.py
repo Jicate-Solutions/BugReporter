@@ -8,6 +8,8 @@ import json
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "windows", "jicate-ai-engine"))
@@ -86,8 +88,11 @@ class LinkTests(unittest.TestCase):
         self.assertTrue(r.host_ok(CDN))
         self.assertTrue(r.host_ok("https://video.fmaa1-1.fna.fbcdn.net/o1/v/x.mp4"))
         for bad in ["http://scontent.cdninstagram.com/a.mp4", "https://evil.com/a.mp4", "https://cdninstagram.com.evil.com/a",
-                    "https://127.0.0.1/a", "https://user:pw@x.cdninstagram.com/a", "https://x.cdninstagram.com:8443/a", "file:///etc/passwd"]:
-            self.assertFalse(r.host_ok(bad), bad)
+                    "https://127.0.0.1/a", "https://user:pw@x.cdninstagram.com/a", "https://x.cdninstagram.com:8443/a", "file:///etc/passwd",
+                    "https://evil.com%2f.cdninstagram.com/a", "https://evil.com\t.cdninstagram.com/a", "https://evil.com\\.cdninstagram.com/a",
+                    "https://evil.com\n.cdninstagram.com/a", "https://x.cdninstagram.com\n", " https://x.cdninstagram.com/a", ""]:
+            self.assertFalse(r.host_ok(bad), repr(bad))
+        self.assertTrue(r.host_ok("https://x.cdninstagram.com:443/a.jpg"))
 
     def test_options_have_no_cookies_no_login_no_cache_instagram_only(self):
         o = r.ydl_options("/tmp/x")
@@ -251,7 +256,7 @@ def user(handle, name="N", pic=PIC):
 class AccountTests(unittest.TestCase):
     def test_tags_and_shared_accounts_with_only_cdn_pictures(self):
         got = r.tagged_accounts([{"usertags": {"in": [{"user": user("cafe.one")}, {"user": user("two", pic="https://evil.com/p.jpg")},
-                                                     {"user": None}, "x", {"user": user("bad handle!")}]},
+                                                     {"user": None}, "x", {"user": user("bad handle!")}, {"user": user("cafe\n")}]},
                                   "coauthor_producers": [user("three", name=None)]}])
         self.assertEqual(got, [{"handle": "cafe.one", "name": "N", "pic_url": PIC}, {"handle": "two", "name": "N", "pic_url": None},
                                {"handle": "three", "name": None, "pic_url": PIC}])
@@ -278,6 +283,34 @@ class AccountTests(unittest.TestCase):
                                            {"handle": "other", "name": None, "source": "caption", "pic": None}])
         f.deps["picture"] = lambda u, p: False
         self.assertIsNone(run(f)[0]["accounts"][0]["pic"])
+
+    def test_a_slow_picture_never_holds_the_reel(self):
+        f = Fakes()
+        f.info = {**f.info, "tagged_accounts": [{"handle": h, "name": None, "pic_url": f"{PIC}&n={h}"} for h in ("fast", "slow", "never")]}
+        asked, release = [], threading.Event()
+
+        def picture(url, path):
+            asked.append(url[-4:])
+            if url.endswith("slow"):
+                release.wait(30)
+            return True
+
+        f.deps["picture"] = picture
+        whole, total = r.fetch_pictures, 0.3
+        r.fetch_pictures = lambda urls, out_dir, pic: whole(urls, out_dir, pic, total)
+        try:
+            began = time.monotonic()
+            out, _ = run(f)
+            took = time.monotonic() - began
+        finally:
+            r.fetch_pictures = whole
+            release.set()
+        self.assertLess(took, 5)
+        self.assertTrue(out["fetched"])
+        self.assertEqual([(a["handle"], bool(a["pic"])) for a in out["accounts"]], [("fast", True), ("slow", False), ("never", False)])
+        time.sleep(0.1)
+        self.assertEqual(asked, ["fast", "slow"])  # none is started after the time is up
+        self.assertLessEqual(r.PICS_TOTAL_S, 10)
 
     def test_post_with_several_items_keeps_the_posts_tags(self):
         f = Fakes({"_type": "playlist", "tagged_accounts": [{"handle": "cafe", "name": None, "pic_url": None}],

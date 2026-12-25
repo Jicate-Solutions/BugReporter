@@ -548,8 +548,13 @@ describe.skipIf(!hasPython)('reel_fetch.py', () => {
 
   it('never signs in and pins yt-dlp', () => {
     const src = readFileSync(join(SCRIPT_DIR, 'reel_fetch.py'), 'utf8');
-    // "username" may be READ from a tagged account; it may never be SET (a yt-dlp sign-in option).
-    expect(src).not.toMatch(/cookiesfrombrowser|["']username["']\s*[:\]]|username\s*=|["']password["']|password\s*=|login\(/);
+    // "username" (a yt-dlp sign-in option) stands in the file once: READ from a tagged account.
+    expect(src.match(/username/gi)).toHaveLength(1);
+    expect(src).toContain('u.get("username")');
+    expect(src).not.toMatch(/cookiesfrombrowser|["']password["']|password\s*=|login\(/);
+    // .netrc sign-in: only the line that turns it off, and the header's "no .netrc".
+    expect(src).toContain('"usenetrc": False');
+    expect(src.replace('"usenetrc": False', '').replace('no .netrc', '')).not.toMatch(/netrc/i);
     expect(src).toMatch(/"cookiefile": None/);
     const req = readFileSync(join(SCRIPT_DIR, 'reel-requirements.txt'), 'utf8');
     expect(req).toMatch(/^yt-dlp==\d{4}\.\d{1,2}\.\d{1,2}$/m);
