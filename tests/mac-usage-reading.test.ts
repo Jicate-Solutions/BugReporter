@@ -44,13 +44,15 @@ const db = vi.hoisted(() => ({
   signal: null as null | AbortSignal
 }));
 
-/** What the database does with an upsert: the conflict column decides which row is replaced, or left alone. */
+/** What the database does with an upsert: the conflict column decides which row is replaced, or left alone. False = nothing was written. */
 function upsertSignIn(row: Row, options: Row = {}) {
   const rows = (db.tables.ai_mac_signin ??= []);
   const column = String(options.onConflict ?? 'runner');
   const hit = rows.find((r) => r[column] === row[column]);
   if (!hit) rows.push({ ...row });
   else if (!options.ignoreDuplicates) Object.assign(hit, row);
+  else return false;
+  return true;
 }
 
 vi.mock('@/lib/supabase/admin', () => ({
@@ -93,8 +95,7 @@ vi.mock('@/lib/supabase/admin', () => ({
               if (db.signin === 'hangs') return new Promise(() => {});
               return { error: { code: db.signin === 'missing' ? 'PGRST205' : '57014', message: db.signin } };
             }
-            db.writes.push({ table, op: 'upsert', row });
-            if (table === 'ai_mac_signin') upsertSignIn(row, options);
+            if (table !== 'ai_mac_signin' || upsertSignIn(row, options)) db.writes.push({ table, op: 'upsert', row });
             return { error: null };
           };
           return { abortSignal: (signal: AbortSignal) => ((db.signal = signal), write()) };
@@ -803,6 +804,8 @@ describe('which account the Mac is signed in to (1 Dec 2026)', () => {
 
   it('is remembered from a subscription with no reading, and when a newer reading was kept', async () => {
     await POST(req({ label: 'ainursing', source: 'mac', subscription: SUB }));
+    // The first push was a while ago: two pushes in the same millisecond would keep the first.
+    db.tables.ai_mac_signin[0].seen_at = '2026-12-01T00:00:00.000Z';
     account('ainursing').updated_at = new Date().toISOString();
     expect(await (await POST(req(reading({ subscription: SUB })))).json()).toEqual({ status: 'kept_newer' });
     expect(signIns().map((r) => r.label)).toEqual(['ainursing', 'ainursing']);
