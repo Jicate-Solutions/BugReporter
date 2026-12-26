@@ -2,11 +2,13 @@
 
 import { useState, useEffect, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
-import { ApplicationClientService } from '@/lib/services/applications/client';
+import {
+  ApplicationClientService,
+  type ApplicationUpdate,
+} from '@/lib/services/applications/client';
 import type {
   Application,
   CreateApplicationPayload,
-  UpdateApplicationPayload,
   RegenerateApiKeyResponse,
 } from '@boobalan_jkkn/shared';
 import toast from 'react-hot-toast';
@@ -87,6 +89,8 @@ export function useApplication(organizationId: string, slug: string) {
     application,
     loading,
     error,
+    /** Show the row a save returned, without reloading the page. */
+    setApplication,
   };
 }
 
@@ -148,7 +152,7 @@ export function useCreateApplication(organizationSlug: string) {
 export function useUpdateApplication() {
   const [updating, setUpdating] = useState(false);
 
-  const updateApplication = useCallback(async (payload: UpdateApplicationPayload) => {
+  const updateApplication = useCallback(async (payload: ApplicationUpdate) => {
     try {
       setUpdating(true);
 
