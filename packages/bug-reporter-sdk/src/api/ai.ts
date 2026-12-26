@@ -1,6 +1,13 @@
 /**
  * Run a pre-approved AI task through the platform's AI door
- * (`/api/v1/public/ai/run`) with the same API key the app uses for bug reports.
+ * (`/api/v1/public/ai/run`).
+ *
+ * This helper sends the app's public API key and nothing else. The door also
+ * asks for a server key (`X-Server-Key`) from every app except the few that had
+ * AI before that rule; any other app gets `rejected` with `SERVER_KEY_REQUIRED`
+ * here and must call the door from its own server instead (see the README).
+ * There is no option for the server key on purpose: this package runs in
+ * browsers, and that key must never reach one.
  *
  * The door is a queue, not a chat endpoint: POST enqueues and answers 202 with
  * a job id, then the job is polled until it is `done` or `error`. This file
@@ -29,7 +36,8 @@ export interface AiTaskError {
    * The platform's code, as sent. Common ones: `ai_not_enabled`,
    * `task_not_permitted`, `task_switched_off`, `RATE_LIMIT_EXCEEDED`
    * (or `RATE_LIMITED`), `payload_too_large`, `BAD_REQUEST`, `NOT_FOUND`,
-   * `AI_UNAVAILABLE`. Added by this helper: `job_failed`, `timeout`,
+   * `AI_UNAVAILABLE`, `SERVER_KEY_REQUIRED` (the app must call the door from
+   * its own server). Added by this helper: `job_failed`, `timeout`,
    * `network_error`.
    */
   code: string;

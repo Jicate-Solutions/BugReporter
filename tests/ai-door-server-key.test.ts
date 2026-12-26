@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { NextRequest } from 'next/server';
 
 /**
@@ -121,15 +123,11 @@ describe('who needs the server key', () => {
   it('lists exactly the seven apps that had AI on', () => {
     expect(AI_DOOR_LEGACY_APP_IDS.size).toBe(7);
   });
-  it('every app not on the list needs it, whatever its settings say', () => {
-    expect(aiDoorNeedsServerKey(NEW_APP, {})).toBe(true);
-    expect(aiDoorNeedsServerKey(NEW_APP, { ai: { require_server_key: false } })).toBe(true);
-    expect(aiDoorNeedsServerKey(NEW_APP, null)).toBe(true);
+  it('every app not on the list needs it', () => {
+    expect(aiDoorNeedsServerKey(NEW_APP)).toBe(true);
   });
-  it('a listed app does not, unless it opts in with exactly true', () => {
-    expect(aiDoorNeedsServerKey(LEGACY_APP, {})).toBe(false);
-    expect(aiDoorNeedsServerKey(LEGACY_APP, { ai: { require_server_key: 'true' } })).toBe(false);
-    expect(aiDoorNeedsServerKey(LEGACY_APP, { ai: { require_server_key: true } })).toBe(true);
+  it('a listed app does not: only the list decides', () => {
+    expect(aiDoorNeedsServerKey(LEGACY_APP)).toBe(false);
   });
 });
 
@@ -193,11 +191,15 @@ describe('the seven legacy apps keep working on the public key', () => {
     w.hash = undefined;
     expect((await get()).status).toBe(200);
   });
-  it('a legacy app that opted in is held to the key', async () => {
-    w.appId = LEGACY_APP;
+  // The app form drops settings it does not know at every save, so a guard kept
+  // in the settings would come and go by itself. Only the list in code decides.
+  it('no setting changes who needs the key, in either direction', async () => {
     w.appSettings = { ai: { require_server_key: true } };
+    w.appId = LEGACY_APP;
+    expect((await post()).status).toBe(202);
+    w.appSettings = { ai: { require_server_key: false } };
+    w.appId = NEW_APP;
     expect((await post()).status).toBe(401);
-    expect((await post(SERVER_KEY)).status).toBe(202);
   });
 });
 
@@ -206,5 +208,33 @@ describe('browsers cannot send the server key', () => {
     const res = await OPTIONS();
     const allowed = (res.headers.get('Access-Control-Allow-Headers') ?? '').toLowerCase();
     expect(allowed).not.toContain('x-server-key');
+  });
+});
+
+describe('what builders are told is what the door does', () => {
+  const read = (file: string) => readFileSync(path.resolve(__dirname, '..', file), 'utf8').replace(/\s+/g, ' ');
+  const README = read('packages/bug-reporter-sdk/README.md');
+  const FORM = read('app/(dashboard)/org/[slug]/apps/_components/application-form.tsx');
+
+  it('the SDK guide says a server key is needed, that the SDK does not send it, and to keep it off the browser', () => {
+    expect(README).not.toMatch(/No extra key/i);
+    expect(README).not.toMatch(/approved AI tasks with the bug reporter API key/);
+    expect(README).toContain('X-Server-Key');
+    expect(README).toContain('This SDK never sends the server key');
+    expect(README).toContain('Never put it in a `NEXT_PUBLIC_` variable');
+    for (const code of ['SERVER_KEY_REQUIRED', 'INVALID_SERVER_KEY']) expect(README).toContain(code);
+  });
+
+  it('the app form does not promise that the existing API key is enough', () => {
+    expect(FORM).not.toContain('using its existing API key');
+    expect(FORM).toContain('X-Server-Key');
+  });
+
+  it('the comments in the SDK do not promise it either', () => {
+    for (const file of ['src/api/ai.ts', 'src/index.ts', 'src/hooks/useAiTask.ts']) {
+      const text = read(`packages/bug-reporter-sdk/${file}`);
+      expect(text, file).not.toMatch(/with the same API key/);
+      expect(text, file).toContain('server key');
+    }
   });
 });

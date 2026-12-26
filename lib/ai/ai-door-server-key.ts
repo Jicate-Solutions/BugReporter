@@ -16,10 +16,10 @@ import { checkServerKey } from '@/lib/middleware/server-key-auth';
  * issued a server key and taken off this list.
  *
  * The exception is in code on purpose, keyed by application id (slugs are only
- * unique within one organization). A settings flag could be wiped by the app
- * form or changed by an app manager; this list can only change through a
- * reviewed PR. settings.ai.require_server_key === true lets a listed app turn
- * the guard on early; nothing in settings can turn it off.
+ * unique within one organization). Nothing in the app's settings has a say,
+ * in either direction: the app form drops settings it does not know at every
+ * save, and an app manager can change them. An app is tightened by taking its
+ * id off this list, in a reviewed PR, after it was issued a server key.
  */
 export const AI_DOOR_LEGACY_APP_IDS: ReadonlySet<string> = new Set([
   '206e9116-5e72-456d-b4e3-0ed219e0c33e', // ai-door-dogfood
@@ -32,10 +32,8 @@ export const AI_DOOR_LEGACY_APP_IDS: ReadonlySet<string> = new Set([
 ]);
 
 /** True when this app must send X-Server-Key to use the AI door. */
-export function aiDoorNeedsServerKey(applicationId: string, settings: unknown): boolean {
-  if (!AI_DOOR_LEGACY_APP_IDS.has(applicationId)) return true;
-  const ai = (settings as { ai?: { require_server_key?: unknown } } | null | undefined)?.ai;
-  return ai?.require_server_key === true;
+export function aiDoorNeedsServerKey(applicationId: string): boolean {
+  return !AI_DOOR_LEGACY_APP_IDS.has(applicationId);
 }
 
 /**
@@ -44,8 +42,8 @@ export function aiDoorNeedsServerKey(applicationId: string, settings: unknown): 
  */
 export async function aiDoorServerKeyRefusal<T>(
   request: NextRequest,
-  application: { id: string; settings?: unknown }
+  application: { id: string }
 ): Promise<NextResponse<ApiResponse<T>> | null> {
-  if (!aiDoorNeedsServerKey(application.id, application.settings)) return null;
+  if (!aiDoorNeedsServerKey(application.id)) return null;
   return checkServerKey<T>(request, application.id);
 }
