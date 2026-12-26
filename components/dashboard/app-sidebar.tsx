@@ -18,6 +18,7 @@ import {
   CalendarClock,
   Cpu,
   ListChecks,
+  Receipt,
   Repeat,
   Mail,
   IndianRupee
@@ -97,6 +98,12 @@ export function AppSidebar({ orgSlug, orgName, showClientValue = false, ...props
       title: 'AI Routines',
       url: `/org/${orgSlug}/ai/routines`,
       icon: ListChecks,
+      badge: null
+    },
+    {
+      title: 'AI Bills',
+      url: `/org/${orgSlug}/ai/bills`,
+      icon: Receipt,
       badge: null
     },
     {
