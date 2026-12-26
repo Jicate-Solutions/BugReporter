@@ -19,7 +19,8 @@ const db = vi.hoisted(() => ({
   accounts: [] as Row[]
 }));
 
-vi.mock('@/lib/ai-engine/runner-auth', () => ({
+vi.mock('@/lib/ai-engine/runner-auth', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/ai-engine/runner-auth')>()),
   checkEngineRunnerAuth: vi.fn(async () => ({ ok: true, runner: 'jicate-3' }))
 }));
 vi.mock('@/lib/ai-engine/engine', () => ({

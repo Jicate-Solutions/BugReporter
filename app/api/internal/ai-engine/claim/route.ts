@@ -25,9 +25,11 @@
  * A Control Tower check job (system.account_probe) runs on the account it
  * names, whatever the box or worker setting, so its reading is that account's.
  *
- * A runner named "standby-*" (lib/ai-engine/standby.ts) gets a job only when the
- * next one it could run has waited 45 seconds, and is always told to use its
- * box's own sign-in with no fallback, whatever the box or worker setting.
+ * A runner named "standby-*" (lib/ai-engine/standby.ts) gets a job only when one
+ * it could run has waited 45 seconds, and is always told to use its box's own
+ * sign-in with no fallback, whatever the box or worker setting. Its reply alone
+ * carries account.standby = true: the worker then hands a job back, and pauses,
+ * when that sign-in is refused.
  *
  * The runner gets a finished prompt; the recipe lives in the database.
  */
@@ -64,7 +66,7 @@ export async function POST(request: NextRequest) {
     if (isStandbyRunner(auth.runner)) {
       const held = await claimStandbyJob(admin, auth.runner, body.kinds, body.host);
       const job = held && { ...held, account_pin: undefined }; // never sent to a worker
-      const account = { use: null, fallback: false, central: [] };
+      const account = { use: null, fallback: false, central: [], standby: true };
       return NextResponse.json({ job, account }, { status: 200, headers: { 'Cache-Control': 'no-store' } });
     }
     const claimed = await claimEngineJob(admin, auth.runner, body.kinds);

@@ -4,7 +4,7 @@ import { createHash } from 'crypto';
 
 /**
  * /api/internal/ai-engine/claim for a standby worker (runner "standby-*"): a job
- * only when the next one it could run has waited 45 seconds, never a fresh one
+ * only when one it could run has waited 45 seconds, never a fresh one
  * (not even when a normal worker is quicker), and always the box's own sign-in.
  * A normal worker is answered as before.
  */
@@ -60,6 +60,7 @@ vi.mock('@/lib/supabase/admin', () => ({
         eq: (c: string, v: unknown) => (filters.push((r) => r[c] === v), b),
         neq: (c: string, v: unknown) => (filters.push((r) => r[c] !== v), b),
         is: (c: string, v: unknown) => (filters.push((r) => (r[c] ?? null) === v), b),
+        lte: (c: string, v: string) => (filters.push((r) => r[c] <= v), b),
         in: (c: string, vs: unknown[]) => (filters.push((r) => vs.includes(r[c])), b),
         order: (c: string, o?: { ascending?: boolean }) => (orders.push({ c, asc: o?.ascending !== false }), b),
         limit: (n: number) => ((lim = n), b),
@@ -98,7 +99,7 @@ const claim = async (token = STANDBY, body: Row = { kinds: ['claude'], host: 'Bi
 };
 const jobs = () => db.tables.ai_jobs;
 const standbyRow = () => db.tables.ai_runners.find((r) => r.name === 'standby-1')!;
-const OWN_SIGN_IN = { use: null, fallback: false, central: [] };
+const OWN_SIGN_IN = { use: null, fallback: false, central: [], standby: true };
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -167,16 +168,13 @@ describe('claim by a standby worker', () => {
     expect(jobs()[0]).toMatchObject({ status: 'queued', attempts: 1 });
   });
 
-  it.each(['ai_tasks:select', 'ai_jobs:select'])('a failed look (%s) means nothing to do, never a claim', async (fail) => {
+  it.each(['ai_tasks:select', 'ai_jobs:select'])('a failed look (%s) is an error, not "no jobs", and claims nothing', async (fail) => {
     db.tables.ai_jobs = [job('a', 60_000)];
     db.fail = fail;
-    expect(await claim()).toEqual({ status: 200, body: { job: null, account: OWN_SIGN_IN } });
-    expect(jobs()[0].status).toBe('queued');
-  });
-
-  it('an unreadable waiting time means nothing to do', async () => {
-    db.tables.ai_jobs = [job('a', 0, { requested_at: 'junk' })];
-    expect((await claim()).body.job).toBeNull();
+    const { status, body } = await claim();
+    expect(status).toBe(500);
+    expect(body.error.code).toBe('CLAIM_FAILED');
+    expect(jobs()[0]).toMatchObject({ status: 'queued', attempts: 0 });
   });
 
   it('a failed check-in is an error, as for any worker, and claims nothing', async () => {
@@ -191,11 +189,26 @@ describe('claim by a standby worker', () => {
     expect((await claim()).body.job).toMatchObject({ job_id: 'a', attempts: 2 });
   });
 
-  it('looks at the next job in the queue\'s own order: a fresh person-waiting job is next, so nothing', async () => {
-    db.tables.ai_jobs = [job('background', 600_000, { interactive: false }), job('person', 1_000)];
-    expect((await claim()).body.job).toBeNull();
-    jobs()[1].requested_at = ago(45_000);
-    expect((await claim()).body.job.job_id).toBe('person');
+  it('a fresh person-waiting job does not hide an older background job', async () => {
+    db.tables.ai_jobs = [job('person', 1_000), job('background', 600_000, { interactive: false })];
+    expect((await claim()).body.job.job_id).toBe('background');
+    expect(jobs()[0]).toMatchObject({ status: 'queued', attempts: 0, claimed_by: null });
+  });
+
+  it('among jobs that have waited long enough, keeps the queue\'s own order: person waiting, priority, oldest', async () => {
+    db.tables.ai_jobs = [
+      job('background', 600_000, { interactive: false }),
+      job('later', 50_000),
+      job('oldest', 60_000),
+      job('urgent', 45_000, { priority: 50 })
+    ];
+    const order = [];
+    for (let i = 0; i < 4; i++) {
+      const id = (await claim()).body.job.job_id;
+      order.push(id);
+      jobs().find((j) => j.id === id)!.status = 'done';
+    }
+    expect(order).toEqual(['urgent', 'oldest', 'later', 'background']);
   });
 
   it('skips jobs it cannot run: another kind, an account check, a task already at its limit', async () => {

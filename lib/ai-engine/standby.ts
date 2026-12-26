@@ -2,8 +2,9 @@
  * Standby workers (Director 2026-12-26: "Box 1 covers JICATE too").
  *
  * A runner named "standby-*" helps only when the normal workers cannot: it gets
- * a job when the next queued job it could run has waited STANDBY_WAIT_MS or
- * more, else "nothing to do". It always runs on its own box's sign-in.
+ * a queued job it could run once that job has waited STANDBY_WAIT_MS or more,
+ * else "nothing to do". Fresher jobs are not looked at, so one can never hide an
+ * older job behind it. It always runs on its own box's sign-in.
  *
  * It does not claim through fn_ai_engine_claim_v2: that function hands out
  * whatever is next at that instant, so if a normal worker took the old job
@@ -12,9 +13,11 @@
  * untouched (status and attempts guarded in one UPDATE). If someone else was
  * first, no row matches and the answer is "nothing to do".
  *
- * The price: this UPDATE is outside the claim function's lock, so if a normal
- * worker starts another job of the same task between the look and the claim, that
- * task can run one job over its max_inflight until one of them finishes.
+ * The price: the look and this UPDATE are outside the claim function's lock, so
+ * when any other worker, normal or standby, starts a job of the same task at the
+ * same moment, that task can go over its max_inflight until jobs finish. Each
+ * standby runs one job at a time, so it adds at most one: with one standby the
+ * task is at most one over, with two standbys at most two, and so on.
  *
  * Waiting is counted from requested_at, which a re-queue does not change (the
  * database keeps no re-queue time). It is what the person has waited in all, so
@@ -35,21 +38,21 @@ type TaskRow = EngineSpec & {
   effort?: string | null;
   tools?: unknown;
 };
-type QueuedJob = { id: string; job_type: string; app_slug: string; attempts: number; payload: unknown; requested_at: string };
+type QueuedJob = { id: string; job_type: string; app_slug: string; attempts: number; payload: unknown };
 
 /**
- * The next queued job this standby could run, with its recipe, in the claim
- * function's own order (person waiting, priority, oldest; tasks at max_inflight
- * skipped; switched-off tasks still drain). Account checks are left out: each
- * must run on the account it names, and a standby only has its box's sign-in.
- * Throws when any read fails.
+ * The next queued job this standby could run that has waited STANDBY_WAIT_MS,
+ * with its recipe, in the claim function's own order (person waiting, priority,
+ * oldest; tasks at max_inflight skipped; switched-off tasks still drain).
+ * Account checks are left out: each must run on the account it names, and a
+ * standby only has its box's sign-in. Throws when any read fails.
  */
 async function nextJobFor(admin: SupabaseClient, kinds: string[]): Promise<{ job: QueuedJob; task: TaskRow } | null> {
   const [tasks, running] = await Promise.all([
     admin.from('ai_tasks').select('*').in('runner_kind', kinds).neq('job_type', PROBE_JOB_TYPE),
     admin.from('ai_jobs').select('job_type').eq('status', 'running')
   ]);
-  if (tasks.error || running.error) throw new Error((tasks.error ?? running.error)?.message);
+  if (tasks.error || running.error) throw new Error(`standby look failed: ${(tasks.error ?? running.error)?.message}`);
   const inflight = new Map<string, number>();
   for (const r of (running.data ?? []) as { job_type: string }[]) {
     inflight.set(r.job_type, (inflight.get(r.job_type) ?? 0) + 1);
@@ -59,14 +62,15 @@ async function nextJobFor(admin: SupabaseClient, kinds: string[]): Promise<{ job
 
   const { data, error } = await admin
     .from('ai_jobs')
-    .select('id, job_type, app_slug, attempts, payload, requested_at')
+    .select('id, job_type, app_slug, attempts, payload')
     .eq('status', 'queued')
     .in('job_type', open.map((t) => t.job_type))
+    .lte('requested_at', new Date(Date.now() - STANDBY_WAIT_MS).toISOString())
     .order('interactive', { ascending: false })
     .order('priority')
     .order('requested_at')
     .limit(1);
-  if (error) throw new Error(error.message);
+  if (error) throw new Error(`standby look failed: ${error.message}`);
   const job = ((data ?? []) as QueuedJob[])[0];
   const task = job && open.find((t) => t.job_type === job.job_type);
   return task ? { job, task } : null;
@@ -86,17 +90,11 @@ export async function claimStandbyJob(
   // That call stored an empty kinds list: put the real one back.
   await admin.from('ai_runners').update({ kinds, ...(host ? { host } : {}) }).eq('name', runner);
 
-  let next: Awaited<ReturnType<typeof nextJobFor>>;
-  try {
-    next = await nextJobFor(admin, kinds);
-  } catch (e) {
-    console.error('[ai-engine/standby] look failed, nothing claimed:', e instanceof Error ? e.message : e);
-    return null;
-  }
+  // A failed look throws (the route answers 500 and the worker waits longer each
+  // time): "no jobs" would look healthy while nothing is being covered.
+  const next = await nextJobFor(admin, kinds);
   if (!next) return null;
   const { job, task } = next;
-  // Written so that an unreadable time (NaN) also means "not yet".
-  if (!(Date.now() - Date.parse(job.requested_at) >= STANDBY_WAIT_MS)) return null;
 
   const now = new Date().toISOString();
   const attempts = job.attempts + 1;
