@@ -3,6 +3,8 @@
  *
  *   1. Workers down: no JICATE worker has checked in for 15 minutes → one email.
  *      One more when a worker is back. Never repeated while the state holds.
+ *      Standby workers do not count: one checking in must not hide this. The
+ *      email says so when one is helping meanwhile.
  *   2. Safety alerts: open alerts raised since the last email → one email, at
  *      most once an hour; alerts raised in between are counted in the next one.
  *      The email carries counts and a link only, never the learner's words.
@@ -24,6 +26,8 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { Resend } from 'resend';
+import { isStandbyRunner } from '@/lib/ai-engine/runner-auth';
+import { STANDBY_WAIT_MS } from '@/lib/ai-engine/standby';
 import { enqueueAccountProbes, PROBE_JOB_TYPE } from '@/lib/ai-engine/accounts';
 
 const DOWN_AFTER_MS = 15 * 60_000;
@@ -136,6 +140,25 @@ async function linkSlug(admin: SupabaseClient, organizationId: string | null): P
   return (data as { slug: string } | null)?.slug ?? null;
 }
 
+/**
+ * Is a standby worker helping: checking in, and its last run (if any) worked?
+ * A standby whose sign-in was refused checked in minutes ago too, so the check-in
+ * alone is not enough. Anything unreadable counts as "no".
+ */
+async function standbyHelping(admin: SupabaseClient, runners: { name: string; last_seen_at: string }[], now: number): Promise<boolean> {
+  for (const r of runners) {
+    if (!isStandbyRunner(r.name) || !(now - new Date(r.last_seen_at).getTime() < DOWN_AFTER_MS)) continue;
+    const { data, error } = await admin
+      .from('ai_usage')
+      .select('success')
+      .eq('runner', r.name)
+      .order('invoked_at', { ascending: false })
+      .limit(1);
+    if (!error && (data as { success: boolean }[] | null)?.[0]?.success !== false) return true;
+  }
+  return false;
+}
+
 export async function runEngineWatch(admin: SupabaseClient, origin: string): Promise<WatchSummary> {
   const to = (process.env.AI_ALERT_EMAIL ?? '')
     .split(',')
@@ -148,7 +171,8 @@ export async function runEngineWatch(admin: SupabaseClient, origin: string): Pro
 
   // 1. Workers
   const { data: runners } = await admin.from('ai_runners').select('name, last_seen_at');
-  const rows = (runners ?? []) as { name: string; last_seen_at: string }[];
+  const allRunners = (runners ?? []) as { name: string; last_seen_at: string }[];
+  const rows = allRunners.filter((r) => !isStandbyRunner(r.name));
   const anyRecent = rows.some((r) => now - new Date(r.last_seen_at).getTime() < DOWN_AFTER_MS);
   const workers: WatchSummary['workers'] = rows.length === 0 ? 'none-registered' : anyRecent ? 'up' : 'down';
   const slugForWorkers = await linkSlug(admin, null);
@@ -156,11 +180,14 @@ export async function runEngineWatch(admin: SupabaseClient, origin: string): Pro
 
   if (workers === 'down' && !state.workers_down && to.length) {
     const last = rows.map((r) => r.last_seen_at).sort().pop();
+    const helped = await standbyHelping(admin, allRunners, now);
     const ok = await send(
       to,
-      'JICATE AI workers are offline',
+      helped ? 'JICATE AI main workers are offline (a standby is helping)' : 'JICATE AI workers are offline',
       [
-        'No JICATE AI worker has checked in for 15 minutes. Until the Windows box is back, students asking the Plug the Leak coach are told it is resting, and other AI jobs wait.',
+        helped
+          ? `No main JICATE AI worker has checked in for 15 minutes. A standby worker is checking in and takes the jobs it can run once they have waited ${STANDBY_WAIT_MS / 1000} seconds, so answers come more slowly. You will not get another email if the standby stops too.`
+          : 'No JICATE AI worker has checked in for 15 minutes. Until the Windows box is back, students asking the Plug the Leak coach are told it is resting, and other AI jobs wait.',
         last ? `Last check-in: ${new Date(last).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}.` : '',
         'Check that the Windows box is switched on and online. You will get one more email when it is back.'
       ].filter(Boolean),
