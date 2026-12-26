@@ -268,7 +268,7 @@ describe('the accounts card on the AI Routines page', () => {
     db.tables.ai_mac_signin = [];
     const set = 'Set to it: Box 1 (no JICATE workers), Box 2 (2 JICATE workers); but';
     const aiece = db.tables.ai_accounts[1];
-    aiece.seven_day_util = 0.99;
+    aiece.seven_day_util = 1;
     let html = await open();
     expect(rowOf(html, 'aiece')[0]).toBe(`${set} it reads full, so they may be on another account.`);
     expect(lines(html)).not.toContain('In use');
