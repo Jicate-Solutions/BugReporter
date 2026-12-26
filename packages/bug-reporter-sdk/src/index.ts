@@ -14,7 +14,8 @@ export type { LeaderboardPanelProps } from './components/LeaderboardPanel';
 export { useBugReporter } from './hooks/useBugReporter';
 export type { ApiClientConfig } from './api/client';
 
-// AI helper (1.4.0): run the app's approved AI tasks with the same API key.
+// AI helper (1.4.0): run the app's approved AI tasks. It sends the API key only,
+// so it works only for apps the platform does not ask a server key of (see README).
 export { runAiTask } from './api/ai';
 export type {
   AiTaskError,
