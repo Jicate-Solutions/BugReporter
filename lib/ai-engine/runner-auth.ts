@@ -53,6 +53,10 @@
  * text of the allowed app's new bugs and write wrong progress notes. Revoke by
  * setting revoked_at.
  *
+ * STANDBY workers (2026-12-26): a runner whose name starts with "standby-" is a
+ * normal worker token for every route here. Only /claim treats it differently:
+ * it gets a job only after that job has waited (lib/ai-engine/standby.ts).
+ *
  * - an X-API-Key header → 401. Application keys never drive the engine.
  * - missing or short token → 401. Unknown or revoked hash → 401.
  * - the runner name comes from the token's row, never from the request body.
@@ -89,6 +93,13 @@ export const BUGFIX_PREFIX = 'bugfix-';
 
 export function isBugFixRunner(runner: string): boolean {
   return runner.startsWith(BUGFIX_PREFIX);
+}
+
+/** Runner names with this prefix are standby workers (see above). */
+export const STANDBY_PREFIX = 'standby-';
+
+export function isStandbyRunner(runner: string): boolean {
+  return runner.startsWith(STANDBY_PREFIX);
 }
 
 type RunnerKind = 'worker' | 'lane' | 'usage' | 'bugfix';

@@ -3,6 +3,7 @@
  *
  *   1. Workers down: no JICATE worker has checked in for 15 minutes → one email.
  *      One more when a worker is back. Never repeated while the state holds.
+ *      Standby workers do not count: one checking in must not hide this.
  *   2. Safety alerts: open alerts raised since the last email → one email, at
  *      most once an hour; alerts raised in between are counted in the next one.
  *      The email carries counts and a link only, never the learner's words.
@@ -24,6 +25,7 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { Resend } from 'resend';
+import { isStandbyRunner } from '@/lib/ai-engine/runner-auth';
 import { enqueueAccountProbes, PROBE_JOB_TYPE } from '@/lib/ai-engine/accounts';
 
 const DOWN_AFTER_MS = 15 * 60_000;
@@ -148,7 +150,7 @@ export async function runEngineWatch(admin: SupabaseClient, origin: string): Pro
 
   // 1. Workers
   const { data: runners } = await admin.from('ai_runners').select('name, last_seen_at');
-  const rows = (runners ?? []) as { name: string; last_seen_at: string }[];
+  const rows = ((runners ?? []) as { name: string; last_seen_at: string }[]).filter((r) => !isStandbyRunner(r.name));
   const anyRecent = rows.some((r) => now - new Date(r.last_seen_at).getTime() < DOWN_AFTER_MS);
   const workers: WatchSummary['workers'] = rows.length === 0 ? 'none-registered' : anyRecent ? 'up' : 'down';
   const slugForWorkers = await linkSlug(admin, null);

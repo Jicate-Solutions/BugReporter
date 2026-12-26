@@ -25,14 +25,19 @@
  * A Control Tower check job (system.account_probe) runs on the account it
  * names, whatever the box or worker setting, so its reading is that account's.
  *
+ * A runner named "standby-*" (lib/ai-engine/standby.ts) gets a job only when the
+ * next one it could run has waited 45 seconds, and is always told to use its
+ * box's own sign-in with no fallback, whatever the box or worker setting.
+ *
  * The runner gets a finished prompt; the recipe lives in the database.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { createAdminClient } from '@/lib/supabase/admin';
-import { checkEngineRunnerAuth } from '@/lib/ai-engine/runner-auth';
+import { checkEngineRunnerAuth, isStandbyRunner } from '@/lib/ai-engine/runner-auth';
 import { claimEngineJob } from '@/lib/ai-engine/engine';
+import { claimStandbyJob } from '@/lib/ai-engine/standby';
 import { pickAuto, resolveBoxAccount } from '@/lib/ai-engine/accounts';
 
 export const dynamic = 'force-dynamic';
@@ -56,6 +61,12 @@ export async function POST(request: NextRequest) {
   const body = bodySchema.parse(await request.json().catch(() => ({})));
 
   try {
+    if (isStandbyRunner(auth.runner)) {
+      const held = await claimStandbyJob(admin, auth.runner, body.kinds, body.host);
+      const job = held && { ...held, account_pin: undefined }; // never sent to a worker
+      const account = { use: null, fallback: false, central: [] };
+      return NextResponse.json({ job, account }, { status: 200, headers: { 'Cache-Control': 'no-store' } });
+    }
     const claimed = await claimEngineJob(admin, auth.runner, body.kinds);
     const { account_pin: pin = null, ...job } = claimed ?? { account_pin: null };
     // After the claim, which has upserted this runner's heartbeat row.

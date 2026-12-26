@@ -123,6 +123,20 @@ describe('runEngineWatch, one box dark', () => {
     expect(state.value.dark_boxes).toBeUndefined();
   });
 
+  it('a standby worker checking in does not hide that every normal worker is down', async () => {
+    const state = { value: { last_reminder_date: '2026-10-24' } as Record<string, unknown> };
+    const tables = {
+      ai_runners: [
+        { name: 'jicate-1', host: 'DESKTOP-1LB1FCS', last_seen_at: ago(16 * 60_000) },
+        { name: 'standby-1', host: 'Biometric', last_seen_at: ago(10_000) }
+      ],
+      ai_boxes: []
+    };
+    const r = await runEngineWatch(fakeAdmin(tables, state), 'https://tower.test');
+    expect(r.workers).toBe('down');
+    expect(r.sent).toEqual(['workers-down', 'box-dark:DESKTOP-1LB1FCS']);
+  });
+
   it('keeps a dark box dark, with no false "back" email, when a read fails', async () => {
     const state = { value: { dark_boxes: ['Biometric'], last_reminder_date: '2026-10-24' } as Record<string, unknown> };
     vi.spyOn(console, 'error').mockImplementation(() => {});
