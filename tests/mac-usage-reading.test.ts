@@ -38,6 +38,8 @@ const db = vi.hoisted(() => ({
   subscriptionColumn: null as null | string,
   /** How the sign-in table (ai_mac_signin) misbehaves: null = it works. */
   signin: null as null | 'missing' | 'down' | 'throws' | 'hangs',
+  /** How long each subscription write takes, in milliseconds. */
+  slow: 0,
   /** The abort signal the last sign-in write was given. */
   signal: null as null | AbortSignal
 }));
@@ -78,6 +80,8 @@ vi.mock('@/lib/supabase/admin', () => ({
       const b: Record<string, unknown> = {
         select: () => b,
         eq: (c: string, v: unknown) => (filters.push((r) => r[c] === v), b),
+        lt: (c: string, v: string) => (filters.push((r) => String(r[c]) < v), b),
+        abortSignal: (signal: AbortSignal) => ((db.signal = signal), b),
         is: (c: string, v: unknown) => (filters.push((r) => (r[c] ?? null) === v), b),
         // Only .not(column, 'is', value) is used: "is not that value", which an empty field also passes.
         not: (c: string, _op: string, v: unknown) => (filters.push((r) => (r[c] ?? null) !== v), b),
@@ -111,6 +115,8 @@ vi.mock('@/lib/supabase/admin', () => ({
               // An update awaited as it is (no row asked back): every matching row is changed, none is fine.
               const error = subscriptionError();
               if (error) return ok({ data: null, error });
+              const isSubscription = Object.keys(patch).some((k) => SUBSCRIPTION_COLUMNS.includes(k));
+              if (db.slow && isSubscription) return setTimeout(() => ok({ data: null, error: null }), db.slow);
               const hits = rows();
               for (const hit of hits) Object.assign(hit, patch);
               if (hits.length) db.writes.push({ table, op: 'update', row: patch });
@@ -164,6 +170,7 @@ beforeEach(() => {
   db.subscription = null;
   db.subscriptionColumn = null;
   db.signin = null;
+  db.slow = 0;
   db.tables = {
     ai_runner_tokens: [
       { runner: 'macusage-mac', token_sha256: sha(MAC), revoked_at: null },
@@ -834,6 +841,31 @@ describe('which account the Mac is signed in to (1 Dec 2026)', () => {
       { runner: 'macusage-two', label: 'aimech', seen_at: '2026-12-01T00:00:00.000Z' },
       { runner: 'macusage-mac', label: 'aimech', seen_at: expect.not.stringContaining('T00:00:00.000Z') }
     ]);
+  });
+
+  it('an older sign-in that is written late never replaces a newer one', async () => {
+    const { recordMacSignIn } = await import('@/lib/ai-engine/mac-usage');
+    const { createAdminClient } = await import('@/lib/supabase/admin');
+    const [older, newer] = [Date.parse('2026-12-01T10:00:00Z'), Date.parse('2026-12-01T10:10:00Z')];
+    await recordMacSignIn(createAdminClient() as never, 'macusage-mac', 'aimech', newer);
+    await recordMacSignIn(createAdminClient() as never, 'macusage-mac', 'ainursing', older);
+    expect(db.tables.ai_mac_signin).toEqual([{ runner: 'macusage-mac', label: 'aimech', seen_at: new Date(newer).toISOString() }]);
+    await recordMacSignIn(createAdminClient() as never, 'macusage-mac', null, newer + 1);
+    expect(db.tables.ai_mac_signin).toMatchObject([{ label: null }]);
+  });
+
+  it('is stamped with when the push arrived, not with when its other writes were done', async () => {
+    vi.useFakeTimers();
+    try {
+      const arrived = new Date().toISOString();
+      db.slow = 1_500; // the subscription writes take this long, and this push is overtaken meanwhile
+      const push = POST(req(reading({ subscription: SUB })));
+      await vi.runAllTimersAsync();
+      expect((await push).status).toBe(200);
+      expect(db.tables.ai_mac_signin).toMatchObject([{ label: 'ainursing', seen_at: arrived }]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('a table that never answers holds the push up for 2 seconds at most, and the request is dropped', async () => {

@@ -262,8 +262,9 @@ describe('buildReadings with the signed-in account', () => {
     expect('subscription' in send[1]).toBe(false);
   });
 
-  it('adds nothing when the signed-in account is not in the cache, or there is none', () => {
+  it('adds nothing to any reading when the signed-in account is not in the cache, or there is none', () => {
     const other = mod.buildReadings(cache, NOW, mod.subscriptionOf(oauth({ emailAddress: at('director') })));
+    expect(other.send.pop()).toMatchObject({ label: 'director' }); // on its own, see below
     const none = mod.buildReadings(cache, NOW, null);
     const sameNameOtherDomain = mod.buildReadings(cache, NOW, mod.subscriptionOf(oauth({ emailAddress: ['aimech', 'other.test'].join('@') })));
     for (const out of [other, none, sameNameOtherDomain, mod.buildReadings(cache, NOW)]) {
@@ -461,12 +462,21 @@ describe('the signed-in account has no reading to send (23 Nov 2026)', () => {
     expect(macReadingSchema.safeParse(out.send[0]).success).toBe(false);
   });
 
-  it('sends nothing alone for anyone else, with nobody signed in, or for an account not in the cache', () => {
+  it('sends nothing alone for anyone else, with nobody signed in, or for a namesake of another domain', () => {
     const cache = { accounts: { [at('aimech')]: noReading[0], [at('ainursing')]: noReading[0] } };
     expect(mod.buildReadings(cache, NOW, null).send).toEqual([]);
-    expect(mod.buildReadings(cache, NOW, mod.subscriptionOf(oauth({ emailAddress: at('director') }))).send).toEqual([]);
     expect(mod.buildReadings(cache, NOW, mod.subscriptionOf(oauth({ emailAddress: ['aimech', 'other.test'].join('@') }))).send).toEqual([]);
     expect(mod.buildReadings(cache, NOW, mod.subscriptionOf(oauth())).send.map((b) => b.label)).toEqual(['aimech']);
+  });
+
+  it('signed in to an account the usage list does not hold: said, so the old account stops being the Mac\'s', () => {
+    const cache = { accounts: { [at('aimech')]: fresh } };
+    const out = mod.buildReadings(cache, NOW, mod.subscriptionOf(oauth({ emailAddress: at('director') })));
+    expect(out.send.at(-1)).toEqual({ label: 'director', source: 'mac', subscription: SUB });
+    expect(out.send.find((b) => b.label === 'aimech')).not.toHaveProperty('subscription');
+    // an address of another domain could be a namesake of a Tower account: never sent
+    const stranger = mod.buildReadings(cache, NOW, mod.subscriptionOf(oauth({ emailAddress: ['aiece', 'other.test'].join('@') })));
+    expect(stranger.send.map((b) => b.label)).toEqual(['aimech']);
   });
 
   it('a fresh reading still carries the subscription itself, once', () => {

@@ -65,6 +65,7 @@ function fail(code: string, message: string, status: number) {
 }
 
 export async function POST(request: NextRequest) {
+  const arrived = Date.now();
   const admin = createAdminClient();
   const auth = await checkEngineRunnerAuth(request, admin, { usage: true });
   if (!auth.ok) return auth.response;
@@ -106,7 +107,7 @@ export async function POST(request: NextRequest) {
   }
   if (!current) {
     // Signed in to an account the Tower does not have: the Mac is on none of the accounts here.
-    if (subscription) await recordMacSignIn(admin, auth.runner, null, Date.now());
+    if (subscription) await recordMacSignIn(admin, auth.runner, null, arrived);
     return fail('NOT_FOUND', 'No Control Tower account with that label.', 404);
   }
 
@@ -114,7 +115,7 @@ export async function POST(request: NextRequest) {
   // That runs AFTER the reading is settled, so it can never get in the way of the guard below.
   const done = async (status: 'stored' | 'kept_newer' | 'subscription_only' | 'subscription_dropped') => {
     await fillSubscriptionFromMac(admin, label, subscription, Date.now());
-    if (subscription) await recordMacSignIn(admin, auth.runner, label, Date.now());
+    if (subscription) await recordMacSignIn(admin, auth.runner, label, arrived);
     return NextResponse.json({ status }, { status: 200 });
   };
 

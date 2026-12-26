@@ -199,8 +199,10 @@ export const tableMissing = (code: string | undefined) => code === 'PGRST205' ||
 export const MAC_SIGNIN_TIMEOUT_MS = 2_000;
 
 /**
- * Remember which account this Mac was signed in to at this push, stamped with
- * the server's clock. The Mac sends a subscription part for the signed-in
+ * Remember which account this Mac was signed in to at this push. `arrived` =
+ * when the push reached the server, by its clock. A push that is written late
+ * never replaces a newer one: the row is made when there is none, and changed
+ * only while what it holds is older. The Mac sends a subscription part for the signed-in
  * account only, so that part is what says it; a label of null means the Mac is
  * signed in to an account the Tower does not have. One row per Mac, so after a
  * switch the old account stops being the Mac's at once. NEVER throws: this is
@@ -211,24 +213,34 @@ export async function recordMacSignIn(
   admin: SupabaseClient,
   runner: string,
   label: string | null,
-  now: number
+  arrived: number
 ): Promise<void> {
+  const row = { runner, label, seen_at: new Date(arrived).toISOString() };
   const stop = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const write = admin
-      .from(MAC_SIGNIN_TABLE)
-      .upsert({ runner, label, seen_at: new Date(now).toISOString() }, { onConflict: 'runner' })
-      .abortSignal(stop.signal);
-    // The race is what ends the wait; the abort only lets go of the request. The
-    // database may still finish the write after that: it is the same row, true for this push.
+    const write = async () => {
+      const made = await admin
+        .from(MAC_SIGNIN_TABLE)
+        .upsert(row, { onConflict: 'runner', ignoreDuplicates: true })
+        .abortSignal(stop.signal);
+      if (made.error || stop.signal.aborted) return made;
+      return admin
+        .from(MAC_SIGNIN_TABLE)
+        .update({ label, seen_at: row.seen_at })
+        .eq('runner', runner)
+        .lt('seen_at', row.seen_at)
+        .abortSignal(stop.signal);
+    };
+    // The race is what ends the wait; the abort only lets go of the request. The database
+    // may still finish a write after that, which is harmless: it never replaces a newer push.
     const late = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         reject(new Error('took too long'));
         stop.abort();
       }, MAC_SIGNIN_TIMEOUT_MS);
     });
-    const { error } = await Promise.race([write, late]);
+    const { error } = await Promise.race([write(), late]);
     if (error && !tableMissing(error.code)) {
       console.error('[ai-engine/mac-usage] sign-in not remembered:', error.message);
     }

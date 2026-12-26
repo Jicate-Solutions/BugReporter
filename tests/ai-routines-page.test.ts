@@ -140,7 +140,7 @@ describe('the accounts card on the AI Routines page', () => {
     const html = await open();
     expect(rowOf(html, 'aiece')[0]).toBe('2 computers now: Box 1 (no JICATE workers), Box 2 (2 JICATE workers).');
     expect(rowOf(html, 'aimech')[0]).toMatch(/^1 computer now: the Mac \(push of .*\)\.$/);
-    expect(html).toContain('1 computer took its key: Box 1');
+    expect(html).toContain('a computer that says it is Box 1 (last ');
     expect(html).toContain('sample-app · reel.read (1 run)');
     expect(html).toContain('cannot be seen from here');
     expect(lines(html).filter((l) => l === 'In use')).toHaveLength(2);
@@ -205,8 +205,8 @@ describe('the accounts card on the AI Routines page', () => {
     for (const r of db.tables.ai_runners) r.last_seen_at = ago(6 * MIN);
     const html = await open();
     expect(cardLines(html)).toContain('Not known now: 2 JICATE workers on Box 2 (not heard from for 6 min, may be in a job).');
-    expect(html.split('not heard from for')).toHaveLength(2);
-    expect(rowOf(html, 'aiece')[0]).toBe('2 computers now: Box 1 (no JICATE workers), Box 2 (2 JICATE workers, not heard from just now).');
+    expect(rowOf(html, 'aiece')[0]).toBe('2 computers now: Box 1 (no JICATE workers), Box 2 (2 JICATE workers, not heard from for 6 min).');
+    expect(html.split('not heard from for')).toHaveLength(3); // the card's line and that row, no other
     expect(html).not.toMatch(/worker running|seen on it now/);
     // one of the two asks for a job again
     db.tables.ai_runners[0].last_seen_at = ago(5_000);
@@ -257,30 +257,36 @@ describe('the accounts card on the AI Routines page', () => {
     const html = await open();
     expect(rowOf(html, 'aimech')).toEqual([
       'No box or JICATE worker is set to it.',
-      expect.stringMatching(/^Last 24 hours: 1 computer took its key: Box 1 \(last .*\)\.$/),
+      expect.stringMatching(/^Last 24 hours: a computer that says it is Box 1 \(last .*\) took its key\.$/),
       'Used for, last 24 hours: no JICATE job (test runs not counted).'
     ]);
     expect(html).not.toMatch(/seen on it|not in use|no Mac|or Mac/i);
     for (const note of COVERAGE_NOTES) expect(html).toContain(note);
   });
 
-  it('an account set by hand that is full, refused or without a key is not said to be in use', async () => {
+  it('an account that is full, refused or without a key: the boxes that report being on it count, their workers are doubted', async () => {
     db.tables.ai_mac_signin = [];
-    const set = 'Set to it: Box 1 (no JICATE workers), Box 2 (2 JICATE workers); but';
+    const text = (why: string) =>
+      `2 computers now: Box 1 (no JICATE workers), Box 2 (2 JICATE workers). But ${why}, so the JICATE workers of Box 2 may be on another account.`;
     const aiece = db.tables.ai_accounts[1];
     aiece.seven_day_util = 1;
     let html = await open();
-    expect(rowOf(html, 'aiece')[0]).toBe(`${set} it reads full, so they may be on another account.`);
-    expect(lines(html)).not.toContain('In use');
+    expect(rowOf(html, 'aiece')[0]).toBe(text('it reads full'));
+    expect(lines(html)).toContain('In use');
     aiece.seven_day_util = 0.4;
     Object.assign(db.tables.ai_jobs[0], { status: 'error', error: 'claude error: 401 invalid bearer token' });
     html = await open();
-    expect(rowOf(html, 'aiece')[0]).toBe(`${set} its key is refused, so they may be on another account.`);
+    expect(rowOf(html, 'aiece')[0]).toBe(text('its key is refused'));
     Object.assign(db.tables.ai_jobs[0], { status: 'done', error: null });
     db.tables.ai_account_secrets = db.tables.ai_account_secrets.filter((k) => k.label !== 'aiece');
     html = await open();
-    expect(rowOf(html, 'aiece')[0]).toBe(`${set} it has no key saved in the Control Tower, so they may be on another account.`);
+    expect(rowOf(html, 'aiece')[0]).toBe(text('it has no key saved in the Control Tower'));
+    // the same account with no box helper on it: only its workers are set to it, and nothing counts
+    db.tables.ai_boxes = [box(B2, { agent_seen_at: null })];
+    html = await open();
+    expect(rowOf(html, 'aiece')[0]).toMatch(/^Set to it: Box 2 .*so they may be on another account\.$/);
     expect(lines(html)).not.toContain('In use');
+    db.tables.ai_boxes = [box('Biometric'), box(B2)];
     // keys that could not be read are not "no key"
     db.fail.add('ai_account_secrets');
     html = await open();
@@ -299,7 +305,7 @@ describe('the accounts card on the AI Routines page', () => {
     const html = await open();
     expect(html.split('could not count all 24 hours')).toHaveLength(2);
     expect(cardLines(html).join()).toContain('Keys taken: could not count all 24 hours, only since');
-    expect(rowOf(html, 'aiece')[1]).toMatch(/^Since .*: 1 computer took its key/);
+    expect(rowOf(html, 'aiece')[1]).toMatch(/^Since .*: a computer that says it is Box 1 .* took its key/);
   });
 
   it('a worker of no known computer does not mark the account as in use', async () => {
@@ -339,7 +345,7 @@ describe('the accounts card on the AI Routines page', () => {
   });
 
   it('the Mac with a later push that did not name its account', async () => {
-    db.tables.ai_mac_signin[0].seen_at = ago(30 * MIN);
+    db.tables.ai_mac_signin[0].seen_at = ago(20 * MIN);
     const html = await open();
     expect(rowOf(html, 'aimech')[0]).toMatch(/^Not known now: the Mac \(on this account at its push of .*\)\.$/);
     expect(cardLines(html)[0]).toMatch(/^The Mac: not known now\. It was on aimech at its push of .*, and a later push did not say\.$/);
