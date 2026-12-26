@@ -47,7 +47,7 @@ const MIN = 60_000;
 const HOUR = 60 * MIN;
 
 /** "auto" treats an account as full from here (FULL in lib/ai-engine/accounts.ts). */
-const FULL = 0.95;
+const FULL = 1;
 /** A fall of this much or more between two readings means the week reset. */
 const RESET_FALL = 0.015;
 /** A fall of this much or more with the weekly reset time unchanged: the readings disagree. */
@@ -197,7 +197,7 @@ function rate(perHour: number): string {
 }
 
 /**
- * When the account reaches 95% at its present pace, against when its week
+ * When the account reaches 100% at its present pace, against when its week
  * resets, in one or two plain sentences. The 24-hour pace is used when there
  * is a day of history, else the 3-hour pace, and the sentence says how far
  * back the readings behind it really go.

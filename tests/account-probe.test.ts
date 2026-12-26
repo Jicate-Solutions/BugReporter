@@ -31,13 +31,13 @@ describe('chooseAccount', () => {
   });
 
   it('moves to the next fresh account when priority 1 is full', () => {
-    const r = [reading('aimech', 1, 0.97, 0.5, 60_000), reading('aiahs', 2, 0.1, 0.1, 60_000)];
+    const r = [reading('aimech', 1, 1, 0.5, 60_000), reading('aiahs', 2, 0.1, 0.1, 60_000)];
     expect(chooseAccount(r, labels, NOW)).toBe('aiahs');
   });
 
   it('skips an account not heard from in an hour while a fresh one fits', () => {
     const r = [
-      reading('aimech', 1, 0.97, 0.5, 60_000),
+      reading('aimech', 1, 1, 0.5, 60_000),
       reading('aiahs', 2, 0.1, 0.1, FRESH_MS + 60_000),
       { ...reading('default', 3, 0.1, 0.1, 60_000) }
     ];
@@ -45,13 +45,13 @@ describe('chooseAccount', () => {
   });
 
   it('falls back to the old rule when no fresh account fits, so a box is never stranded', () => {
-    const r = [reading('aimech', 1, 0.97, 0.5, 60_000), reading('aiahs', 2, 0.1, 0.1, FRESH_MS + 60_000)];
+    const r = [reading('aimech', 1, 1, 0.5, 60_000), reading('aiahs', 2, 0.1, 0.1, FRESH_MS + 60_000)];
     expect(chooseAccount(r, ['aimech', 'aiahs'], NOW)).toBe('aiahs');
   });
 
   it('counts a full reading as empty once its window renewed', () => {
     const r = [
-      { ...reading('aimech', 1, 0.99, 0.2, 60_000), five_hour_resets_at: ago(1000) },
+      { ...reading('aimech', 1, 1, 0.2, 60_000), five_hour_resets_at: ago(1000) },
       reading('aiahs', 2, 0.1, 0.1, 60_000)
     ];
     expect(chooseAccount(r, ['aimech', 'aiahs'], NOW)).toBe('aimech');
@@ -59,8 +59,8 @@ describe('chooseAccount', () => {
 
   it('when all are full, picks the one that renews first', () => {
     const r = [
-      { ...reading('aimech', 1, 0.99, 0.2, 60_000), five_hour_resets_at: later(2 * 60 * 60_000) },
-      { ...reading('aiahs', 2, 0.99, 0.2, 60_000), five_hour_resets_at: later(30 * 60_000) }
+      { ...reading('aimech', 1, 1, 0.2, 60_000), five_hour_resets_at: later(2 * 60 * 60_000) },
+      { ...reading('aiahs', 2, 1, 0.2, 60_000), five_hour_resets_at: later(30 * 60_000) }
     ];
     expect(chooseAccount(r, ['aimech', 'aiahs'], NOW)).toBe('aiahs');
   });
@@ -77,7 +77,7 @@ describe('labelsToProbe', () => {
   });
 
   it('skips an account read as full until its window renews', () => {
-    const full = reading('aimech', 1, 0.2, 0.99, PROBE_AFTER_MS + 1000);
+    const full = reading('aimech', 1, 0.2, 1, PROBE_AFTER_MS + 1000);
     expect(labelsToProbe([full], ['aimech'], NOW)).toEqual([]);
     expect(labelsToProbe([{ ...full, seven_day_resets_at: ago(1000) }], ['aimech'], NOW)).toEqual(['aimech']);
   });

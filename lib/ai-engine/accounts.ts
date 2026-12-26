@@ -3,7 +3,7 @@
  * the box agent route (per box, per minute), so both agree on one account.
  *
  * 'auto' = the lowest-priority-number account that still has allowance (both
- * windows under 95%, or already renewed); equal priority goes to the lowest
+ * windows under 100%, or already renewed); equal priority goes to the lowest
  * weekly usage; if none has allowance, the one that renews first.
  * "default" stands for the box's own sign-in.
  *
@@ -40,7 +40,13 @@ type AccountReading = {
   updated_at?: string | null;
 };
 
-const FULL = 0.95;
+/**
+ * An account counts as full only at 100% (Director 2026-12-08 23:13: "squeeze every
+ * token ... reaching 100% means you can stop using and move to the next"). Was 0.95.
+ * Readings lag up to PROBE_AFTER_MS, so a job may still meet a refusal near 100%;
+ * the worker then moves to the next account on its own (fallback).
+ */
+const FULL = 1;
 /** A reading older than this is "not heard from"; auto skips it while a fresh one fits. */
 export const FRESH_MS = 60 * 60_000;
 /** The watch cron checks a stored account again once its reading is this old. */
@@ -248,7 +254,7 @@ export const KEY_MEMORY_MS = 10 * 60_000;
 
 /** The same limit wording the MyJKKN lanes match (windows/jicate-ai-engine/claude-acct.mjs, LIMIT_RE). */
 const LIMIT_WORDS =
-  /rate.?limit|usage limit|hit your [a-z0-9 -]{0,20}limit|limit reached|(?:weekly|session|5-hour) limit\W{0,3}resets|too many requests|\b429\b/;
+  /rate.?limit|usage limit|hit your [a-z0-9 -]{0,20}limit|reached your [a-z0-9 -]{0,20}limit|limit reached|(?:weekly|session|5-hour) limit\W{0,3}resets|too many requests|\b429\b/;
 
 /**
  * The class of a failed check, from Claude's own wording. The text itself is
@@ -546,15 +552,14 @@ export async function resolveBoxAccount(
 
 /**
  * MyJKKN max lanes (lane-key route, 2026-11-11). The Tower does not see the
- * lanes' own usage, so an account can read under 95% here while Claude already
+ * lanes' own usage, so an account can read under 100% here while Claude already
  * refuses it. A lane reports each refusal (refused=<label>); the route logs it
  * and, for LANE_REFUSAL_MS, the account goes to the back of the line for every
  * lane.
  */
 export const LANE_REFUSAL_MS = 30 * 60_000;
 
-/** Per-token cap (W12, PR #93): distinct accounts handed to one lane token per rolling hour. */
-export const LANE_MAX_ACCOUNTS = 3;
+/** How far back the key log is read to see which accounts a lane or runner was handed. */
 export const LANE_CAP_WINDOW_MS = 60 * 60_000;
 
 export type LaneChoice = { label: string } | { label: null; retryAfterSeconds: number };
@@ -563,26 +568,32 @@ export type LaneChoice = { label: string } | { label: null; retryAfterSeconds: n
  * Pure choice for a lane, kept apart from chooseAccount (which the job claim
  * and box agent use, unchanged). Among `labels` (accounts with a stored key;
  * never "default", which has no key to hand out):
- *   1. not refused in this request nor recently, under 95% — fresh reading
+ *   1. not refused in this request nor recently, under 100% — fresh reading
  *      first, then any reading, each by priority (then lowest weekly use);
- *   2. not refused, above 95% — by priority. Director 2026-11-11: use each
+ *   2. not refused, at 100% — by priority. Director 2026-11-11: use each
  *      account up to its REAL limit, so a high reading is tried before giving up;
  *   3. otherwise nothing: retry once the earliest recent refusal expires.
+ * `limitedUntil` (2026-12-09): accounts carrying a limit mark
+ * (lib/ai-engine/account-limit.ts, markedUntil) and when it ends. A mark is a
+ * refusal Claude already gave, so such an account is left out like a recent
+ * refusal (not tried as a 100% account in step 2) until its mark ends.
  */
 export function chooseLaneAccount(
   readings: AccountReading[],
   labels: string[],
   refusedNow: string[],
   refusedRecently: Map<string, number>,
-  now: number
+  now: number,
+  limitedUntil: Map<string, number> = new Map()
 ): LaneChoice {
   const byLabel = new Map(readings.map((r) => [r.label, r]));
   const recent = (l: string) => {
     const at = refusedRecently.get(l);
     return at != null && now - at < LANE_REFUSAL_MS;
   };
+  const marked = (l: string) => (limitedUntil.get(l) ?? 0) > now;
   const info = labels
-    .filter((l) => l !== 'default' && !refusedNow.includes(l) && !recent(l))
+    .filter((l) => l !== 'default' && !refusedNow.includes(l) && !recent(l) && !marked(l))
     .map((l) => {
       const r = byLabel.get(l);
       const five = used(r?.five_hour_util ?? null, r?.five_hour_resets_at ?? null, now);
@@ -598,8 +609,8 @@ export function chooseLaneAccount(
     [...info].sort(order)[0];
   if (pick) return { label: pick.l };
   const expiries = labels
-    .filter((l) => l !== 'default' && recent(l))
-    .map((l) => (refusedRecently.get(l) as number) + LANE_REFUSAL_MS - now);
+    .filter((l) => l !== 'default' && (recent(l) || marked(l)))
+    .map((l) => Math.max(recent(l) ? (refusedRecently.get(l) as number) + LANE_REFUSAL_MS : 0, marked(l) ? (limitedUntil.get(l) as number) : 0) - now);
   const wait = expiries.length ? Math.min(...expiries) : LANE_REFUSAL_MS;
   return { label: null, retryAfterSeconds: Math.max(60, Math.ceil(wait / 1000)) };
 }

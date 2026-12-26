@@ -57,6 +57,7 @@ describe('classifyCheck', () => {
 
   it('tells a limit, a slow check and any other error apart from a bad key', () => {
     expect(classifyCheck(job('error', "claude error: You've hit your usage limit", 0)).kind).toBe('no-allowance');
+    expect(classifyCheck(job('error', "claude error: You've reached your Fable limit. Switch to another model", 0)).kind).toBe('no-allowance');
     expect(classifyCheck(job('error', 'claude timed out after 60s', 0)).kind).toBe('too-slow');
     expect(classifyCheck(job('error', 'claude returned empty output', 0)).kind).toBe('failed');
   });
@@ -589,7 +590,7 @@ describe('labelsToProbe after a key was saved', () => {
   });
 
   it('still skips an account that reads full: checking it would only hit the limit', () => {
-    const full = { ...reading('aiahs', 1, 0.97), updated_at: iso(2 * MIN) };
+    const full = { ...reading('aiahs', 1, 1), updated_at: iso(2 * MIN) };
     expect(labelsToProbe([full] as never, ['aiahs'], now, saved(12 * MIN))).toEqual([]);
   });
 

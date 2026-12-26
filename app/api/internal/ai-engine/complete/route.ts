@@ -6,7 +6,10 @@
  *   { job_id, answer, usage? }                 success
  *   { job_id, error, retry?, usage? }          failure (retry → back in the queue, max 3 tries)
  *   { ..., rate_limited: true }                the Max plan's limit was hit: re-queued without
- *                                              using up one of the job's 3 tries
+ *                                              using up one of the job's 3 tries, AND the
+ *                                              account in usage.account is marked full at
+ *                                              once (lib/ai-engine/account-limit.ts), so
+ *                                              "auto" moves to the next account
  *   usage = { model_id?, account?, limits?, input_tokens?, output_tokens?, duration_ms?,
  *             api_cost_usd?, cache_read_tokens?, cache_write_tokens? }
  *
@@ -27,6 +30,7 @@ import { readSpecForJob, shapeResult } from '@/lib/ai-engine/engine';
 import { PROBE_JOB_TYPE } from '@/lib/ai-engine/accounts';
 import { legacyUsageParams, usageParams, usageSchema } from '@/lib/ai-engine/usage';
 import { recordReadingHistory } from '@/lib/ai-engine/account-pace';
+import { guardReading, isPlanLimit, limitFromRun, limitMarkUpdate, resetFromReading } from '@/lib/ai-engine/account-limit';
 
 export const dynamic = 'force-dynamic';
 
@@ -116,6 +120,12 @@ export async function POST(request: NextRequest) {
   if (body.usage?.account && body.usage.limits) {
     await recordAccountUsage(admin, body.usage.account, body.usage.limits, runner);
   }
+  // After the reading, so the run's own (still 99%) reading never undoes the mark.
+  // Only on Claude's plan-limit wording: "overloaded", a bare 429 or "too many
+  // requests" is a server hiccup and must not bench the account (review of #117).
+  if (!ok && body.rate_limited && isPlanLimit(error) && body.usage?.account && body.usage.account !== 'default') {
+    await markLimitHit(admin, body.usage.account, limitFromRun(error, body.usage.limits, Date.now()), runner);
+  }
   if (outcome.status === 'done' && result?.safeguard === true) {
     await raiseSafetyAlert(admin, body.job_id);
   }
@@ -177,14 +187,83 @@ async function recordAccountUsage(
     reported_by: runner
   };
   const readAt = new Date().toISOString();
-  const { error } = await admin
-    .from('ai_accounts')
-    .upsert({ ...reading, overage_enabled: l.overage_enabled ?? null, updated_at: readAt });
-  if (error) {
-    console.error('[ai-engine/complete] account usage not stored:', error.message);
+  // A limit mark on the account is not undone by a reading of the same window
+  // period (e.g. still 99% while Claude refuses): guardReading keeps it. The
+  // write is guarded on the updated_at just read (as usage-reading does), so a
+  // mark written in between is never overwritten: on 0 rows the row is read
+  // again once and the reading guarded against the new state.
+  let stored = false;
+  for (let attempt = 0; attempt < 2 && !stored; attempt++) {
+    const { data: current, error: readError } = await admin
+      .from('ai_accounts')
+      .select('five_hour_util, seven_day_util, five_hour_resets_at, seven_day_resets_at, reported_by, updated_at')
+      .eq('label', label)
+      .maybeSingle();
+    if (readError) {
+      console.error('[ai-engine/complete] account not read:', readError.message);
+      return;
+    }
+    const cur = current as (Parameters<typeof guardReading>[0] & { updated_at: string | null }) | null;
+    const row = {
+      ...guardReading(cur, { ...reading, updated_at: readAt } as typeof reading & { updated_at: string; reported_by: string | null }, Date.now()),
+      overage_enabled: l.overage_enabled ?? null
+    };
+    if (!cur) {
+      const { error } = await admin.from('ai_accounts').insert(row);
+      if (!error) stored = true;
+      else if (error.code !== '23505') {
+        console.error('[ai-engine/complete] account usage not stored:', error.message);
+        return;
+      }
+      continue; // created by someone else meanwhile: read it and try once more
+    }
+    const base = admin.from('ai_accounts').update(row).eq('label', label);
+    const guarded = cur.updated_at ? base.eq('updated_at', cur.updated_at) : base.is('updated_at', null);
+    const { data: updated, error } = await guarded.select('label').maybeSingle();
+    if (error) {
+      console.error('[ai-engine/complete] account usage not stored:', error.message);
+      return;
+    }
+    stored = Boolean(updated);
+  }
+  if (!stored) {
+    console.error('[ai-engine/complete] account usage not stored: the account changed twice while writing', label);
     return;
   }
   await recordReadingHistory(admin, { ...reading, read_at: readAt });
+}
+
+/**
+ * The run met Claude's limit on this account: mark it full at once
+ * (lib/ai-engine/account-limit.ts), so "auto" moves on within seconds instead
+ * of at the next usage reading. Only an account that exists is marked. Never
+ * fails the job: a lost mark is logged.
+ */
+async function markLimitHit(
+  admin: ReturnType<typeof createAdminClient>,
+  label: string,
+  report: ReturnType<typeof limitFromRun>,
+  runner: string
+) {
+  try {
+    const { data: current, error } = await admin
+      .from('ai_accounts')
+      .select('label, five_hour_util, seven_day_util, five_hour_resets_at, seven_day_resets_at, reported_by, updated_at')
+      .eq('label', label)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!current) return;
+    const now = Date.now();
+    const row = current as Parameters<typeof limitMarkUpdate>[0];
+    // No reset in the run: use the one the stored reading holds, so a real
+    // reset is never overwritten by a 30-minute guess (review of #117).
+    const use = report.resetsAt ? report : resetFromReading(row, now);
+    const mark = limitMarkUpdate(row, use, runner, now);
+    const { error: writeError } = await admin.from('ai_accounts').update(mark.update).eq('label', label);
+    if (writeError) throw new Error(writeError.message);
+  } catch (e) {
+    console.error('[ai-engine/complete] limit mark not written for', label, '-', e instanceof Error ? e.message : e);
+  }
 }
 
 /**

@@ -8,6 +8,8 @@ import json
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "windows", "jicate-ai-engine"))
@@ -33,7 +35,7 @@ class Fakes:
         self.raise_extract = raise_extract
         self.length_s = 30.0
         self.deps = {"extract": self.extract, "download": self.download, "frames": self.frames, "audio": self.audio,
-                     "length": self.length}
+                     "length": self.length, "picture": self.picture}
 
     def extract(self, url, out_dir):
         self.calls.append(("extract", url))
@@ -55,6 +57,10 @@ class Fakes:
     def length(self, path):
         self.calls.append(("length", os.path.basename(path)))
         return self.length_s
+
+    def picture(self, url, path):
+        self.calls.append(("picture", url))
+        return True
 
     def audio(self, path, out_dir):
         self.calls.append(("audio", os.path.basename(path)))
@@ -82,8 +88,11 @@ class LinkTests(unittest.TestCase):
         self.assertTrue(r.host_ok(CDN))
         self.assertTrue(r.host_ok("https://video.fmaa1-1.fna.fbcdn.net/o1/v/x.mp4"))
         for bad in ["http://scontent.cdninstagram.com/a.mp4", "https://evil.com/a.mp4", "https://cdninstagram.com.evil.com/a",
-                    "https://127.0.0.1/a", "https://user:pw@x.cdninstagram.com/a", "https://x.cdninstagram.com:8443/a", "file:///etc/passwd"]:
-            self.assertFalse(r.host_ok(bad), bad)
+                    "https://127.0.0.1/a", "https://user:pw@x.cdninstagram.com/a", "https://x.cdninstagram.com:8443/a", "file:///etc/passwd",
+                    "https://evil.com%2f.cdninstagram.com/a", "https://evil.com\t.cdninstagram.com/a", "https://evil.com\\.cdninstagram.com/a",
+                    "https://evil.com\n.cdninstagram.com/a", "https://x.cdninstagram.com\n", " https://x.cdninstagram.com/a", ""]:
+            self.assertFalse(r.host_ok(bad), repr(bad))
+        self.assertTrue(r.host_ok("https://x.cdninstagram.com:443/a.jpg"))
 
     def test_options_have_no_cookies_no_login_no_cache_instagram_only(self):
         o = r.ydl_options("/tmp/x")
@@ -235,6 +244,101 @@ class RunTests(unittest.TestCase):
             with open(p, "w") as fh:
                 json.dump({"kind": "reel", "shortcode": "../../etc"}, fh)
             self.assertEqual(r.main(["x", p], Fakes().deps), r.EXIT_BAD_INPUT)
+
+
+PIC = "https://scontent-maa2-1.cdninstagram.com/v/t51/p.jpg?x=1"
+
+
+def user(handle, name="N", pic=PIC):
+    return {"username": handle, "full_name": name, "profile_pic_url": pic}
+
+
+class AccountTests(unittest.TestCase):
+    def test_tags_and_shared_accounts_with_only_cdn_pictures(self):
+        got = r.tagged_accounts([{"usertags": {"in": [{"user": user("cafe.one")}, {"user": user("two", pic="https://evil.com/p.jpg")},
+                                                     {"user": None}, "x", {"user": user("bad handle!")}, {"user": user("cafe\n")}]},
+                                  "coauthor_producers": [user("three", name=None)]}])
+        self.assertEqual(got, [{"handle": "cafe.one", "name": "N", "pic_url": PIC}, {"handle": "two", "name": "N", "pic_url": None},
+                               {"handle": "three", "name": None, "pic_url": PIC}])
+
+    def test_odd_shapes_are_no_accounts(self):
+        for odd in [None, [], {}, "x", {"usertags": None, "coauthor_producers": None}, {"usertags": {"in": None}},
+                    {"usertags": [1], "coauthor_producers": {"a": 1}}]:
+            self.assertEqual(r.tagged_accounts(odd), [])
+
+    def test_caption_handles_come_after_tags_once_each(self):
+        got = r.list_accounts([{"handle": "Cafe.One", "name": "N", "pic_url": PIC}],
+                              "At @cafe.one. and @bunboy.official, mail a@b.com (@wink_cbe)!")
+        self.assertEqual([(a["handle"], a["source"], a["pic_url"]) for a in got],
+                         [("Cafe.One", "tag", PIC), ("bunboy.official", "caption", None), ("wink_cbe", "caption", None)])
+        self.assertEqual(len(r.list_accounts([], " ".join(f"@h{i}" for i in range(50)))), r.ACCOUNTS_MAX)
+
+    def test_run_fetches_a_picture_for_tagged_accounts_only(self):
+        f = Fakes()
+        f.info = {**f.info, "description": "try @other", "tagged_accounts": [{"handle": "cafe", "name": "Cafe", "pic_url": PIC}]}
+        out, _ = run(f)
+        self.assertEqual([c for c in f.calls if c[0] == "picture"], [("picture", PIC)])
+        self.assertTrue(out["accounts"][0].pop("pic").endswith("account-0.jpg"))
+        self.assertEqual(out["accounts"], [{"handle": "cafe", "name": "Cafe", "source": "tag"},
+                                           {"handle": "other", "name": None, "source": "caption", "pic": None}])
+        f.deps["picture"] = lambda u, p: False
+        self.assertIsNone(run(f)[0]["accounts"][0]["pic"])
+
+    def test_a_slow_picture_never_holds_the_reel(self):
+        f = Fakes()
+        f.info = {**f.info, "tagged_accounts": [{"handle": h, "name": None, "pic_url": f"{PIC}&n={h}"} for h in ("fast", "slow", "never")]}
+        asked, release = [], threading.Event()
+
+        def picture(url, path):
+            asked.append(url[-4:])
+            if url.endswith("slow"):
+                release.wait(30)
+            return True
+
+        f.deps["picture"] = picture
+        whole, total = r.fetch_pictures, 0.3
+        r.fetch_pictures = lambda urls, out_dir, pic: whole(urls, out_dir, pic, total)
+        try:
+            began = time.monotonic()
+            out, _ = run(f)
+            took = time.monotonic() - began
+        finally:
+            r.fetch_pictures = whole
+            release.set()
+        self.assertLess(took, 5)
+        self.assertTrue(out["fetched"])
+        self.assertEqual([(a["handle"], bool(a["pic"])) for a in out["accounts"]], [("fast", True), ("slow", False), ("never", False)])
+        time.sleep(0.1)
+        self.assertEqual(asked, ["fast", "slow"])  # none is started after the time is up
+        self.assertLessEqual(r.PICS_TOTAL_S, 10)
+
+    def test_post_with_several_items_keeps_the_posts_tags(self):
+        f = Fakes({"_type": "playlist", "tagged_accounts": [{"handle": "cafe", "name": None, "pic_url": None}],
+                   "entries": [{"duration": 9, "formats": [fmt("both")]}]})
+        self.assertEqual([a["handle"] for a in run(f)[0]["accounts"]], ["cafe"])
+
+    def test_picture_from_another_host_is_never_asked_for(self):
+        with tempfile.TemporaryDirectory() as d:
+            for bad in ["https://evil.com/p.jpg", "http://x.cdninstagram.com/p.jpg", "file:///etc/passwd", "https://127.0.0.1/p.jpg"]:
+                self.assertFalse(r.fetch_picture(bad, os.path.join(d, "p.jpg")))
+            self.assertEqual(os.listdir(d), [])
+
+    def test_hook_reads_tags_and_never_breaks_the_reel(self):
+        class IE:
+            def _extract_product(self, product, video_id=None):
+                return {"id": video_id}
+
+        class Ydl:
+            ie = IE()
+
+            def get_info_extractor(self, key):
+                return self.ie
+
+        y = Ydl()
+        found = r._watch_tags(y)
+        self.assertEqual(y.ie._extract_product({"usertags": {"in": [{"user": user("cafe")}]}}, video_id="v"), {"id": "v"})
+        self.assertEqual([a["handle"] for a in found], ["cafe"])
+        self.assertEqual(r._watch_tags(object()), [])
 
 
 if __name__ == "__main__":

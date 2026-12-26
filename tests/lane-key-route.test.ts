@@ -182,7 +182,7 @@ describe('GET /api/internal/ai-engine/lane-key', () => {
     expect((await (await get()).json()).label).toBe('ainursing');
   });
 
-  it('uses an account above 95% before giving up', async () => {
+  it('uses an account at 100% before giving up', async () => {
     handed(['aimech', 'ainursing']);
     const res = await get('?refused=aimech,ainursing');
     expect((await res.json()).label).toBe('aiahs');
@@ -297,13 +297,13 @@ describe('GET /api/internal/ai-engine/lane-key', () => {
     expect(third.label).toBe('aiahs');
   });
 
-  it('fails closed (503) when the key log cannot be read for the ownership / cap check', async () => {
+  it('fails closed (503) when the key log cannot be read for the ownership check', async () => {
     db.failGrants = true;
     const res = await get('?refused=aimech');
     expect(res.status).toBe(503);
     expect((await res.json()).error.code).toBe('LOG_UNAVAILABLE');
     db.failGrants = true;
-    expect((await get()).status).toBe(503); // also without refused=: the cap needs it
+    expect((await get()).status).toBe(503); // also without refused=
   });
 
   it('logs "-" (not an unchecked label) when a refused= ask is rate limited', async () => {
@@ -312,71 +312,25 @@ describe('GET /api/internal/ai-engine/lane-key', () => {
     expect(logs()).toEqual([expect.objectContaining({ label: '-', reason: 'lane: rate limited' })]);
   });
 
-  describe('per-token cap: 3 distinct accounts per rolling hour', () => {
+  describe('no cap on distinct accounts (removed 2026-12-16)', () => {
     beforeEach(() => {
       db.tables.ai_account_secrets.push({ label: 'aiextra', ciphertext: 'sealed:aiextra' });
       db.tables.ai_accounts.push({ label: 'aiextra', priority: 4, five_hour_util: 0.1, seven_day_util: 0.1, five_hour_resets_at: soon, seven_day_resets_at: soon, updated_at: freshAt });
     });
 
-    it('a 4th distinct account gets 429 ACCOUNT_CAP_REACHED, no key, Retry-After', async () => {
+    it('16 Dec outage: three other accounts handed this hour do not block a 4th with room', async () => {
       handed(['ainursing', 'aiahs', 'aiextra'], 'maxlane-biometric', 40 * 60_000);
-      const res = await get(); // would pick aimech: a 4th distinct account
-      expect(res.status).toBe(429);
-      const body = await res.text();
-      expect(JSON.parse(body).error.code).toBe('ACCOUNT_CAP_REACHED');
-      expect(body).not.toContain('key-of-');
-      const wait = Number(res.headers.get('retry-after'));
-      expect(wait).toBeGreaterThan(19 * 60 - 5);
-      expect(wait).toBeLessThanOrEqual(20 * 60 + 1);
-      expect(logs()).toEqual([expect.objectContaining({ label: '-', granted: false, reason: 'lane: account cap reached' })]);
-    });
-
-    it('the cap benches nothing: refusals in a capped request are not written', async () => {
-      handed(['aimech', 'ainursing', 'aiahs']);
-      const res = await get('?refused=aimech,ainursing,aiahs'); // next pick would be aiextra
-      expect(res.status).toBe(429);
-      expect(logs().some((r) => r.reason === 'lane: refused by claude')).toBe(false);
-      // aimech was not benched: a plain ask is handed aimech again (already handed this hour)
-      expect((await (await get()).json()).label).toBe('aimech');
-    });
-
-    it('re-handing an account already handed this hour is allowed at the cap', async () => {
-      handed(['aimech', 'ainursing', 'aiahs']);
       const res = await get();
       expect(res.status).toBe(200);
       expect((await res.json()).label).toBe('aimech');
     });
 
-    it('walking the list stops at the 4th account', async () => {
-      expect((await (await get()).json()).label).toBe('aimech');
-      expect((await (await get('?refused=aimech')).json()).label).toBe('ainursing');
-      expect((await (await get('?refused=aimech,ainursing')).json()).label).toBe('aiahs');
-      expect((await get('?refused=aimech,ainursing,aiahs')).status).toBe(429);
-    });
-
-    it('~1000 re-hands of one account do not let a 4th account through (row cap, newest-first)', async () => {
-      // W12's walk: A, then B, then C (cap full). Then ~1000 plain asks re-hand C
-      // (A and B are benched), filling the newest 1000 log rows with C. Then
-      // refused=C must NOT reach a 4th account.
-      expect((await (await get()).json()).label).toBe('aimech');
-      expect((await (await get('?refused=aimech')).json()).label).toBe('ainursing');
-      expect((await (await get('?refused=ainursing')).json()).label).toBe('aiahs');
-      for (let i = 0; i < 1000; i++) {
-        const r = await get();
-        expect(r.status).toBe(200);
-      }
-      const granted = logs().filter((r) => r.granted === true);
-      expect(granted.length).toBeGreaterThan(1000);
-      const res = await get('?refused=aiahs');
-      expect(res.status).toBe(429);
-      expect((await res.json()).error.code).toBe('ACCOUNT_CAP_REACHED');
-      expect(logs().some((r) => r.granted === true && r.label === 'aiextra')).toBe(false);
-    }, 30_000);
-
-    it('grants older than an hour, or to another lane, do not count', async () => {
-      handed(['ainursing', 'aiahs', 'aiextra'], 'maxlane-biometric', 61 * 60_000);
-      handed(['ainursing', 'aiahs', 'aiextra'], 'maxlane-otherbox');
-      expect((await get()).status).toBe(200);
+    it('rolls past three refused accounts to the 4th, and logs every refusal', async () => {
+      handed(['aimech', 'ainursing', 'aiahs']);
+      const res = await get('?refused=aimech,ainursing,aiahs');
+      expect(res.status).toBe(200);
+      expect((await res.json()).label).toBe('aiextra');
+      expect(logs().filter((r) => r.reason === 'lane: refused by claude')).toHaveLength(3);
     });
   });
 
@@ -454,7 +408,7 @@ describe('chooseLaneAccount', () => {
   });
   const readings = [r('a', 1, 0.5, 0.5), r('b', 2, 0.1, 0.1), r('c', 3, 0.97, 0.2)];
 
-  it('takes priority order among accounts under 95%', () => {
+  it('takes priority order among accounts under 100%', () => {
     expect(chooseLaneAccount(readings, ['a', 'b', 'c'], [], new Map(), now)).toEqual({ label: 'a' });
   });
 
@@ -470,7 +424,7 @@ describe('chooseLaneAccount', () => {
     expect(chooseLaneAccount(readings, ['a', 'b', 'c'], [], old, now)).toEqual({ label: 'a' });
   });
 
-  it('falls to an account above 95% when the rest were refused', () => {
+  it('falls to an account at 100% when the rest were refused', () => {
     expect(chooseLaneAccount(readings, ['a', 'b', 'c'], ['a', 'b'], new Map(), now)).toEqual({ label: 'c' });
   });
 

@@ -12,7 +12,8 @@
  *      drain's fences — allowed tools, settings, model — stay exactly as they
  *      were), with CLAUDE_CODE_OAUTH_TOKEN set ONLY in that child's environment;
  *      — but ONLY when the arguments fence the run off from the shell and the
- *      web (fenceOf below; W12 review, PR #93). An unfenced run never gets a
+ *      web (fenceOf below; W12 review, PR #93), or load the two web tools and
+ *      NOTHING else in one exact shape (webFenceOf below). An unfenced run never gets a
  *      Tower key: the Tower is not even asked, and the run goes on the box's
  *      own sign-in exactly as before this shim.
  *      The one argument a fenced run does NOT get back unchanged is the value
@@ -74,7 +75,14 @@ const MAX_ATTEMPTS = 6;
 // The weekly / session / 5-hour words count only in a limit message ("hit your ... limit",
 // "... limit reached", "... limit · resets"), never alone: a run that failed for another
 // reason and merely mentions "weekly limit" must not roll to the next account (W12, #94).
-export const LIMIT_RE = /rate.?limit|usage limit|hit your [a-z0-9 -]{0,20}limit|limit reached|(?:weekly|session|5-hour) limit\W{0,3}resets|too many requests|\b429\b/i;
+export const LIMIT_RE = /rate.?limit|usage limit|hit your [a-z0-9 -]{0,20}limit|reached your [a-z0-9 -]{0,20}limit|limit reached|(?:weekly|session|5-hour) limit\W{0,3}resets|too many requests|\b429\b/i;
+// Of those, Claude's words for a PLAN limit only (the Tower's own list,
+// lib/ai-engine/account-limit.ts). Only these are reported to the Tower's
+// account-limit route: a bare 429 or "too many requests" is a hiccup, and
+// "context limit reached" or "maximum turns limit reached" is about one long run,
+// never the account. Keep the three copies of this list the same (a test checks).
+export const PLAN_LIMIT_RE = /usage limit|(?:hit|reached) your (?![a-z0-9 -]{0,20}\b(?:context|turns?|tokens?)\b)[a-z0-9 -]{0,20}limit|(?:weekly|session|5-hour) limit(?: reached|\W{0,3}resets)|limit reached\|\d{10}\b/i;
+export const LIMIT_REPORT_TIMEOUT_MS = 5_000;
 export const AUTH_RE = /failed to authenticate|oauth access token|invalid api key|not logged in|\b401\b/i;
 // "Your organization has disabled Claude subscription access for Claude Code": the account
 // cannot run here at all, so it rolls like a bad key. The WHOLE phrase only (spaces may be
@@ -87,7 +95,9 @@ export const ORG_BLOCK_RE = /your\s+organization\s+has\s+disabled\s+claude\s+sub
  * that can write could plant .claude/settings.json hooks or .mcp.json in its
  * folder for the next run to start, key in hand). Anything else — Bash,
  * PowerShell, WebFetch, WebSearch, Edit, Write, Task/Agent, mcp__*, "default",
- * a name we do not know — means no key.
+ * a name we do not know — means no key. WebSearch and WebFetch stay OUT of this
+ * set: beside a file tool they would let a run send out what it read. A run that
+ * loads web tools ONLY has its own, narrower rule: webFenceOf.
  * The file tools must be scoped to the run's own folder, "Read(./**)" style:
  * a bare "Read" or "Read(C:/...)" can reach C:\jicate-ai\maxlane-biometric.env
  * (the lane token) wherever it sits (W12 re-review, PR #93).
@@ -125,6 +135,12 @@ const UNSAFE_OPTIONS = new Map([
   ['--plugin-url', 'MCP, plugin or settings by argument'],
   ['--add-dir', 'extra folders by argument']
 ]);
+/**
+ * The one --mcp-config value that gets past UNSAFE_OPTIONS: no servers at all,
+ * this exact text. Beside --strict-mcp-config (which every keyed run must have)
+ * it says what leaving it out says. Any other text, a file path included, is refused.
+ */
+const EMPTY_MCP_CONFIG = '{"mcpServers":{}}';
 /** Why a --settings argument got no key. Fixed words: the value is never echoed. */
 const SETTINGS_REASON = 'settings by argument: not the strict shape';
 
@@ -224,6 +240,8 @@ const SETTINGS_MAX_CHARS = 16_384;
 const POLLUTING_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 /** A deny rule: ToolName or ToolName(...), one rule per string. Deny only narrows, so any tool name will do. */
 const DENY_RULE_RE = /^[A-Za-z][A-Za-z0-9_-]*(?:\(.*\))?$/s;
+/** The one wildcard deny rule taken: claude's own spelling for "every MCP tool". Never an allow rule. */
+const DENY_ALL_MCP = 'mcp__*';
 
 /**
  * The ONE shape of --settings value a fenced run may carry (proof-read.mjs,
@@ -239,7 +257,8 @@ const DENY_RULE_RE = /^[A-Za-z][A-Za-z0-9_-]*(?:\(.*\))?$/s;
  *   no ask);
  * - every allow rule passes the SAME check as an --allowedTools rule
  *   (toolProblem), one rule per string;
- * - every deny rule looks like a tool rule (deny can only narrow);
+ * - every deny rule looks like a tool rule, or is exactly "mcp__*" (deny can
+ *   only narrow);
  * - defaultMode is one of SAFE_PERMISSION_MODES;
  * - no key written twice, no "__proto__" / "constructor" / "prototype" key, no
  *   array entry that is not a string.
@@ -249,6 +268,17 @@ const DENY_RULE_RE = /^[A-Za-z][A-Za-z0-9_-]*(?:\(.*\))?$/s;
  * @returns {string | null}
  */
 export function strictSettings(raw) {
+  return settingsWithAllow(raw, (rule) => toolProblem(rule) === null);
+}
+
+/**
+ * strictSettings with the allow-rule check as an argument: the same shape for
+ * every run, a different list of allowed rules for a web-only one (webFenceOf).
+ * @param {string} raw
+ * @param {(rule: string) => boolean} allowOk
+ * @returns {string | null}
+ */
+function settingsWithAllow(raw, allowOk) {
   if (typeof raw !== 'string' || raw.length > SETTINGS_MAX_CHARS) return null;
   const text = raw.trim();
   if (!text.startsWith('{')) return null; // a file path, an array, a string, a number, null
@@ -274,7 +304,7 @@ export function strictSettings(raw) {
       for (const rule of allow) {
         // one rule per string (as --allowedTools would split it), and a safe one
         const split = toolNames(rule);
-        if (split.length !== 1 || split[0] !== rule || toolProblem(rule)) return null;
+        if (split.length !== 1 || split[0] !== rule || !allowOk(rule)) return null;
       }
       p.allow = [...allow];
     }
@@ -283,7 +313,7 @@ export function strictSettings(raw) {
       if (!strings(deny)) return null;
       for (const rule of deny) {
         const split = toolNames(rule);
-        if (split.length !== 1 || split[0] !== rule || !DENY_RULE_RE.test(rule)) return null;
+        if (split.length !== 1 || split[0] !== rule || !(DENY_RULE_RE.test(rule) || rule === DENY_ALL_MCP)) return null;
       }
       p.deny = [...deny];
     }
@@ -321,8 +351,108 @@ function sourcesTokens(args) {
   return args.filter((a) => /^--setting-sources(?:=|$)/.test(a)).length;
 }
 
+/** The only tools a web-only run may load. Exact names, as claude spells them. */
+const WEB_TOOLS = new Set(['WebSearch', 'WebFetch']);
 /**
- * May this claude run be handed a Tower key? Parses the drain's arguments the
+ * Deny rules a web-only run must carry in --settings, word for word.
+ * - every file, shell, write, agent and MCP tool by name: a second lock behind
+ *   --tools. "Task" also removes claude's Agent tool, through which claude can
+ *   hand a page to its built-in "web-fetch" helper agent;
+ * - WebFetch to this machine, the private IPv4 ranges, cloud metadata and local
+ *   names. A "*" in the middle of a name stands for ONE part between two dots
+ *   or colons ("10.*" matches nothing useful, "10.*.*.*" the whole range;
+ *   "[::ffff:*:*]" is every IPv4 address written as IPv6). claude reads
+ *   decimal, hex, octal and short spellings as the plain address first. Tried
+ *   with claude 2.1.347;
+ * - WebFetch to claude.ai and its content host, where claude's own login could count.
+ * NOT covered: a public name that resolves to a private address, and the IPv6
+ * private ranges fc00::/7 and fe80::/10 (one rule per way of writing them, over
+ * 100; claude itself refused every IPv6 address tried). ACCOUNTS.md, "WEB-ONLY RUNS".
+ */
+export const WEB_REQUIRED_DENY = [
+  'Bash', 'Read', 'Write', 'Edit', 'NotebookEdit', 'Task', 'Glob', 'Grep', DENY_ALL_MCP,
+  ...['localhost', '127.0.0.1', '0.0.0.0', '[::1]', '169.254.169.254', 'metadata.google.internal',
+    '*.local', '*.lan', '*.internal', '*.home.arpa', '*.localhost',
+    '127.*.*.*', '10.*.*.*', '192.168.*.*', '169.254.*.*',
+    ...Array.from({ length: 16 }, (_, i) => `172.${16 + i}.*.*`), '[::]', '[::ffff:*:*]',
+    'claude.ai', '*.claudeusercontent.com'].map((host) => `WebFetch(domain:${host})`)
+];
+/** The whole option list of a web-only run. Anything else, a prompt argument or "--" included: no key. */
+const WEB_FLAGS = new Set(['-p', '--print', '--no-session-persistence', '--verbose', '--strict-mcp-config', '--disable-slash-commands']);
+const WEB_VALUE_OPTIONS = new Set([
+  '--model', '--output-format', '--append-system-prompt', '--setting-sources', '--settings', '--permission-mode',
+  '--tools', '--allowedTools', '--mcp-config'
+]);
+
+/** "WebSearch,WebFetch" -> those names, when there is at least one and every one is a web tool; else null. */
+function webNames(value) {
+  const names = toolNames(value);
+  return names.length > 0 && names.every((t) => WEB_TOOLS.has(t)) ? names : null;
+}
+
+/**
+ * The web-only profile (research-drain.mjs stage A, Dec 2026). A run that can
+ * reach the web can also SEND to it, in the address it fetches, so unlike the
+ * general fence this is a closed list: only the options that helper uses, each
+ * at most once, values as the next argument. That keeps out what would put
+ * something worth sending in front of the model (--system-prompt-file,
+ * --append-system-prompt-file, --resume, --continue) with no tool call at all.
+ * A key only when ALL of:
+ *   - --tools names WebSearch and / or WebFetch and nothing else;
+ *   - --allowedTools, if given, and permissions.allow name only tools that are
+ *     loaded, bare (no "WebFetch(domain:...)" allow rule);
+ *   - --permission-mode dontAsk AND defaultMode dontAsk in the settings;
+ *   - --setting-sources project, exactly;
+ *   - -p, --strict-mcp-config and --disable-slash-commands are there;
+ *   - --mcp-config, if given, is EMPTY_MCP_CONFIG;
+ *   - --settings is in the strict shape and denies everything in WEB_REQUIRED_DENY.
+ * The model never sees the key: it is in claude's environment, and neither web
+ * tool can read an environment or a file. File mentions are off (noMentionsEnv).
+ * Returns null when this is not a run that loads web tools only: fenceOf's
+ * general rules then decide, and they refuse every web tool.
+ * @param {string[]} args
+ * @returns {{ ok: boolean, reason?: string, args?: string[] } | null}
+ */
+function webFenceOf(args) {
+  const checked = args.map(String);
+  const toolsAt = checked.indexOf('--tools');
+  const loaded = toolsAt >= 0 && toolsAt + 1 < checked.length ? webNames(checked[toolsAt + 1]) : null;
+  if (!loaded) return null;
+  const no = (why) => ({ ok: false, reason: `web-only run: ${why}` });
+  const given = new Map();
+  for (let i = 0; i < checked.length; i++) {
+    const flag = checked[i];
+    const takesValue = WEB_VALUE_OPTIONS.has(flag);
+    if (!takesValue && !WEB_FLAGS.has(flag)) return no('an argument outside its list');
+    if (given.has(flag)) return no('an option given twice');
+    if (!takesValue) { given.set(flag, true); continue; }
+    if (i + 1 >= checked.length || checked[i + 1].startsWith('-')) return no('option value missing or looks like a flag');
+    given.set(flag, checked[++i]);
+  }
+  // Read again from the parsed list: the "--tools" found above could have been another option's value.
+  const tools = given.has('--tools') ? webNames(given.get('--tools')) : null;
+  if (!tools) return no('no --tools list of web tools');
+  const isLoaded = (rule) => tools.includes(rule);
+  if (given.has('--allowedTools') && !toolNames(given.get('--allowedTools')).every(isLoaded)) return no('allows more than it loads');
+  if (given.get('--permission-mode') !== 'dontAsk') return no('no --permission-mode dontAsk');
+  if (given.get('--setting-sources') !== 'project') return no('no --setting-sources project');
+  if (!given.has('-p') && !given.has('--print')) return no('no -p');
+  if (!given.has('--strict-mcp-config')) return no('no --strict-mcp-config');
+  if (!given.has('--disable-slash-commands')) return no('no --disable-slash-commands');
+  if (given.has('--mcp-config') && given.get('--mcp-config') !== EMPTY_MCP_CONFIG) return no('MCP servers by argument');
+  const canonical = given.has('--settings') ? settingsWithAllow(given.get('--settings'), isLoaded) : null;
+  if (canonical === null) return no('--settings missing or not the strict shape');
+  const perms = JSON.parse(canonical).permissions ?? {};
+  if (perms.defaultMode !== 'dontAsk') return no('settings without defaultMode dontAsk');
+  if (!WEB_REQUIRED_DENY.every((rule) => perms.deny?.includes(rule))) return no('a required deny rule is missing');
+  checked[checked.indexOf('--settings') + 1] = canonical; // claude gets the text the shim wrote
+  return { ok: true, args: checked };
+}
+
+/**
+ * May this claude run be handed a Tower key? A run that loads web tools and
+ * nothing else is decided by webFenceOf alone; the rest of this comment is the
+ * general fence, for every other run. Parses the drain's arguments the
  * way claude.exe (commander) does, so a flag hidden as another option's value
  * or after "--" is not mistaken for a fence. A key is handed ONLY when ALL of:
  *   - --tools, the set of tools claude LOADS, with plain names from SAFE_TOOLS
@@ -339,7 +469,8 @@ function sourcesTokens(args) {
  *   - --strict-mcp-config (no MCP servers from the user's config: they would
  *     start with the key in their environment);
  *   - no option from UNSAFE_OPTIONS (bypass, --permission-prompt-tool, MCP,
- *     plugins, --add-dir), and no option this list does not know
+ *     plugins, --add-dir; the one exception is --mcp-config EMPTY_MCP_CONFIG,
+ *     given once, with nothing after it but the next option), and no option this list does not know
  *     (fails safe: add a real drain's harmless option here if one needs it);
  *   - --settings, if given at all: once only in the whole argument list, as
  *     "--settings <value>" (never "--settings=<value>"), with a value in the
@@ -370,6 +501,8 @@ function sourcesTokens(args) {
  * @returns {{ ok: boolean, reason?: string, args?: string[] }}
  */
 export function fenceOf(args) {
+  const web = webFenceOf(args);
+  if (web) return web;
   const checked = args.map(String);
   const settingsCount = settingsTokens(checked);
   const sourcesCount = sourcesTokens(checked);
@@ -379,6 +512,7 @@ export function fenceOf(args) {
   let mode_ = false;
   let sources_ = false;
   let strictMcp = false;
+  let emptyMcpSeen = false;
   const no = (reason) => ({ ok: false, reason });
   for (let i = 0; i < args.length; i++) {
     const a = String(args[i]);
@@ -406,6 +540,13 @@ export function fenceOf(args) {
       while (i + 1 < args.length && !String(args[i + 1]).startsWith('-')) vals.push(String(args[++i]));
       return vals;
     };
+    // claude takes every argument up to the next "-" one as a further MCP config, so nothing may follow the empty one.
+    if (a === '--mcp-config' && !emptyMcpSeen && i + 1 < args.length && String(args[i + 1]) === EMPTY_MCP_CONFIG &&
+        (i + 2 >= args.length || String(args[i + 2]).startsWith('-'))) {
+      emptyMcpSeen = true;
+      i++;
+      continue;
+    }
     if (UNSAFE_OPTIONS.has(flag)) return no(UNSAFE_OPTIONS.get(flag));
     if (PLAIN_FLAGS.has(flag)) {
       if (inline !== null) return no('unknown or unsafe option');
@@ -686,11 +827,25 @@ function runClaude(args, env, input) {
  * null. Any of the three rolls to the next account the same way. Only a failed run counts (non-zero exit, or a JSON result with
  * is_error) — the text of a good answer is never matched. stream-json's
  * rate_limit_event lines (present on every run) are ignored, and with JSON
- * output only stderr and the final result line are read.
+ * output only stderr and the final result line are read. Lines of type "user"
+ * are dropped first: in stream-json those are tool results, so web page text. A
+ * run that crashed right after reading a page that says "usage limit reached"
+ * would otherwise mark a good account as full. Claude's own limit message comes
+ * in an assistant or result line or on stderr, never in a "user" line.
  */
 export function refusalOf(run) {
+  const text = failureText(run);
+  if (text === null) return null;
+  if (LIMIT_RE.test(text)) return 'limit';
+  if (AUTH_RE.test(text)) return 'auth';
+  if (ORG_BLOCK_RE.test(text)) return 'org';
+  return null;
+}
+
+/** The text refusalOf reads of a FAILED run (stderr and the final result line); null for a run that worked. */
+export function failureText(run) {
   const outText = run.stdout.toString('utf8');
-  const lines = outText.split(/\r?\n/).filter((l) => l.trim() && !l.includes('"rate_limit_event"'));
+  const lines = outText.split(/\r?\n/).filter((l) => l.trim() && !l.includes('"rate_limit_event"') && !l.startsWith('{"type":"user"'));
   let isError = false;
   let parsedLast = false;
   const last = lines.at(-1);
@@ -703,11 +858,52 @@ export function refusalOf(run) {
   if (run.code === 0 && !isError) return null;
   // JSON output: only the final result line counts, never the transcript before
   // it (a run that failed for another reason may mention "429" anywhere).
-  const text = `${run.stderr.toString('utf8')}\n${parsedLast ? last : lines.join('\n')}`;
-  if (LIMIT_RE.test(text)) return 'limit';
-  if (AUTH_RE.test(text)) return 'auth';
-  if (ORG_BLOCK_RE.test(text)) return 'org';
-  return null;
+  return `${run.stderr.toString('utf8')}\n${parsedLast ? last : lines.join('\n')}`;
+}
+
+/**
+ * The text a limit REPORT may rest on: stderr and the failed result line's own
+ * words, nothing else. Narrower than failureText on purpose: a wrong roll costs
+ * one run, a wrong report benches a good account for every box. So an assistant
+ * line ("The page says: usage limit reached") or plain text output never counts.
+ */
+export function limitReportText(run) {
+  const words = [run.stderr.toString('utf8')];
+  for (const line of run.stdout.toString('utf8').split(/\r?\n/)) {
+    if (!line.includes('is_error')) continue;
+    let parsed;
+    try { parsed = JSON.parse(line); } catch { continue; }
+    for (const d of Array.isArray(parsed) ? parsed : [parsed]) {
+      if (d?.type === 'result' && d.is_error === true && typeof d.result === 'string') words.push(d.result);
+    }
+  }
+  return words.join('\n');
+}
+
+/**
+ * Tell the Tower that Claude refused `label` (an account it handed this lane)
+ * for its PLAN limit, so "auto" moves every box off it at once
+ * (POST /api/internal/ai-engine/account-limit, the lane token). Waits at most
+ * 5 s and never throws: a failed report must not fail the run. The reset is
+ * sent only in the exact form "... limit reached|<epoch seconds>".
+ */
+export async function reportLimit(cfg, label, text, fetchImpl = fetch) {
+  if (!cfg || !PLAN_LIMIT_RE.test(String(text ?? ''))) return false;
+  const m = /limit reached\|(\d{10})\b/i.exec(String(text));
+  const resets = m && Number(m[1]) * 1000 > Date.now() ? Number(m[1]) : null;
+  try {
+    const res = await fetchImpl(`${cfg.url.replace(/\/+$/, '')}/api/internal/ai-engine/account-limit`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${cfg.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(resets ? { label, resets_at: resets } : { label }),
+      signal: AbortSignal.timeout(LIMIT_REPORT_TIMEOUT_MS)
+    });
+    log(`limit report account=${label} status=${res.status}`);
+    return res.ok;
+  } catch (e) {
+    log(`limit report account=${label} not sent (${e?.name ?? 'error'})`);
+    return false;
+  }
 }
 
 let current = null;
@@ -830,6 +1026,7 @@ async function main() {
     const why = refusalOf(last);
     log(`attempt=${attempt} account=${label} exit=${last.code}${why ? ` refused=${why}` : ''}`);
     if (!why || label === 'own-sign-in' || input === null) break;
+    if (why === 'limit') await reportLimit(cfg, label, limitReportText(last));
     refused.push(label);
   }
 

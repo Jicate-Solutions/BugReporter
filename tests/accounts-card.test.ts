@@ -221,7 +221,7 @@ describe('accountViews', () => {
   });
 
   it('says a full account is skipped on purpose until it resets', () => {
-    const a = account('aimech', { seven_day_util: 0.96, seven_day_resets_at: '2026-11-25T17:00:00Z', updated_at: ago(9 * 60 * MIN) });
+    const a = account('aimech', { seven_day_util: 1, seven_day_resets_at: '2026-11-25T17:00:00Z', updated_at: ago(9 * 60 * MIN) });
     const [v] = accountViews([a], checks({ aimech: 'working' }, ago(9 * 60 * MIN)), lines, NOW);
     expect(v.status.text).toMatch(/^Key works\. Full until Wed, 10:30 pm\. Checked again automatically right after it resets\.$/i);
     expect(v.badges).toEqual([{ tone: 'amber', text: 'Full' }]);
@@ -246,7 +246,7 @@ describe('accountViews', () => {
 
   it('a full account never promises a check: it is skipped on purpose until it resets', () => {
     // Before: "Still checking this key. The result shows here within about 15 minutes." beside a "Full" badge, for days.
-    const a = account('aimech', { seven_day_util: 0.96, seven_day_resets_at: '2026-11-25T17:00:00Z', updated_at: ago(9 * 60 * MIN) });
+    const a = account('aimech', { seven_day_util: 1, seven_day_resets_at: '2026-11-25T17:00:00Z', updated_at: ago(9 * 60 * MIN) });
     for (const kind of ['rechecking', 'not-checked'] as const) {
       const [v] = accountViews([a], checks({ aimech: kind }, null), lines, NOW);
       expect(v.status.text).toMatch(/^Full until Wed, 10:30 pm\. Checked again automatically right after it resets\.$/i);

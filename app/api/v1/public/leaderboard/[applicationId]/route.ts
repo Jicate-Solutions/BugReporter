@@ -136,9 +136,11 @@ export const GET = withApiKeyAuth(
 
       for (const bug of bugReports || []) {
         // Get reporter identifier - prefer metadata.reporter_email, fallback to reporter_user_id
-        const metadata = bug.metadata as { reporter_email?: string; reporter_name?: string } | null;
+        const metadata = bug.metadata as { reporter_email?: string; reporter_name?: unknown } | null;
         const reporterEmail = metadata?.reporter_email;
-        const reporterName = metadata?.reporter_name;
+        // Some apps send the email as the name; such a name is never shown.
+        const rawName = typeof metadata?.reporter_name === 'string' ? metadata.reporter_name.trim() : '';
+        const reporterName = rawName.includes('@') ? '' : rawName;
 
         // Skip if no reporter identifier
         if (!reporterEmail && !bug.reporter_user_id) continue;
@@ -203,11 +205,11 @@ export const GET = withApiKeyAuth(
 
       // Build leaderboard directly from collected data
       // (No need to fetch profiles since reporter info comes from metadata)
+      // The grouping key (an email or a user id) never leaves the server.
       const leaderboard = reporterKeys
         .map((key) => ({
-          user_id: key, // Use email as identifier
-          email: key.includes('@') ? key : null, // Only set email if it looks like an email
-          full_name: reporterNames.get(key) || key.split('@')[0] || 'Anonymous',
+          email: null, // Kept for response shape; always null
+          full_name: reporterNames.get(key) || 'Anonymous',
           avatar_url: null,
           total_points: reporterPoints.get(key) || 0,
           total_bugs: reporterBugCounts.get(key) || 0
@@ -215,8 +217,10 @@ export const GET = withApiKeyAuth(
         .sort((a, b) => b.total_points - a.total_points) // Sort by points descending
         .slice(0, limit); // Limit results
 
-      // Add rank
+      // Add rank. user_id only tells rows of this response apart; it is not
+      // stable between requests.
       const rankedLeaderboard = leaderboard.map((entry, index) => ({
+        user_id: `reporter-${index + 1}`,
         ...entry,
         rank: index + 1
       }));
