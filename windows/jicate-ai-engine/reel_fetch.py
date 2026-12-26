@@ -32,7 +32,9 @@ for faster-whisper.
 Prints ONE JSON object on stdout (ASCII-escaped):
     fetched:   {"fetched": true, "caption", "duration_s", "uploader",
                 "frames": [{"index", "t", "path", "bytes", "thumb", "thumb_bytes"}],
-                "audio": {"path", "seconds", "cut"} | null, "detail": null}
+                "audio": {"path", "seconds", "cut"} | null,
+                "accounts": [{"handle", "name", "source": "tag" | "caption",
+                              "pic": <path> | null}], "detail": null}
     not:       {"fetched": false, "detail": "<code>"}   (code below)
 Exit 0 either way: a reel that cannot be fetched is an answer, not a crash.
 Exit 3 = bad input (no valid shortcode). The link and the caption are never
@@ -46,8 +48,8 @@ import json
 import os
 import re
 import sys
+import threading
 import wave
-from urllib.parse import urlsplit
 
 EXIT_BAD_INPUT = 3
 
@@ -67,6 +69,16 @@ CAPTION_MAX = 4000
 SOCKET_TIMEOUT_S = 20
 # Instagram serves reel files from its own CDN; refuse anything else.
 MEDIA_HOST_SUFFIXES = (".cdninstagram.com", ".fbcdn.net")
+# Read on the link exactly as given: a parser would drop a tab or keep a %2f or
+# a backslash in the host. No user@, no port but 443.
+MEDIA_LINK_RE = re.compile(r"https://([A-Za-z0-9.-]+)(?::443)?(?:[/?#]|\Z)")
+ACCOUNTS_MAX = 20          # tagged and mentioned accounts handed on
+PICS_MAX = 10              # profile pictures fetched per reel
+PIC_MAX_BYTES = 40 * 1024  # they are about 150 px, a few KB each
+PIC_TIMEOUT_S = 5
+PICS_TOTAL_S = 10          # all pictures together; after that, handles without pictures
+HANDLE_RE = re.compile(r"[A-Za-z0-9._]{1,30}")  # use with fullmatch
+MENTION_RE = re.compile(r"(?<![A-Za-z0-9._@])@([A-Za-z0-9_](?:[A-Za-z0-9._]{0,28}[A-Za-z0-9_])?)")
 
 
 class BadInput(Exception):
@@ -98,12 +110,8 @@ def reel_url(inp):
 
 def host_ok(url):
     """True when a media link is https on Instagram's own CDN."""
-    try:
-        p = urlsplit(url)
-    except ValueError:
-        return False
-    host = (p.hostname or "").lower()
-    return p.scheme == "https" and p.port in (None, 443) and not p.username and host.endswith(MEDIA_HOST_SUFFIXES)
+    m = MEDIA_LINK_RE.match(url)
+    return bool(m) and m.group(1).lower().endswith(MEDIA_HOST_SUFFIXES)
 
 
 def detail_for(message):
@@ -182,6 +190,42 @@ def pick_formats(info):
     raise NotFetched("no_video")
 
 
+def tagged_accounts(product):
+    """
+    The accounts a reel tags or is shared with, from the media object yt-dlp
+    already read (it drops them itself): [{"handle", "name", "pic_url"}].
+    Anything of an unexpected shape is skipped, never an error.
+    """
+    if isinstance(product, list):
+        product = product[0] if product else None
+    if not isinstance(product, dict):
+        return []
+    tags = product.get("usertags")
+    tags = tags.get("in") if isinstance(tags, dict) else None
+    users = [t.get("user") for t in tags if isinstance(t, dict)] if isinstance(tags, list) else []
+    shared = product.get("coauthor_producers")
+    users += shared if isinstance(shared, list) else []
+    out = []
+    for u in users:
+        handle = u.get("username") if isinstance(u, dict) else None
+        if not isinstance(handle, str) or not HANDLE_RE.fullmatch(handle):
+            continue
+        name, pic = u.get("full_name"), u.get("profile_pic_url")
+        out.append({"handle": handle, "name": name[:100] if isinstance(name, str) and name else None,
+                    "pic_url": pic if isinstance(pic, str) and host_ok(pic) else None})
+    return out
+
+
+def list_accounts(tagged, caption):
+    """Tagged accounts first, then handles only written in the caption; each handle once, at most ACCOUNTS_MAX."""
+    out = {}
+    for a in tagged or []:
+        out.setdefault(a["handle"].lower(), {**a, "source": "tag"})
+    for handle in MENTION_RE.findall(caption or ""):
+        out.setdefault(handle.lower(), {"handle": handle, "name": None, "pic_url": None, "source": "caption"})
+    return list(out.values())[:ACCOUNTS_MAX]
+
+
 def frame_times(duration, n=FRAMES):
     """n moments spread over the reel, away from the very start and end."""
     d = float(duration) if isinstance(duration, (int, float)) and duration > 0 else 0.0
@@ -233,10 +277,86 @@ def ydl_extract(url, out_dir):
 
     try:
         with yt_dlp.YoutubeDL(ydl_options(out_dir)) as ydl:
-            info = ydl.extract_info(url, download=False)
-            return ydl.sanitize_info(info)
+            tagged = _watch_tags(ydl)
+            info = ydl.sanitize_info(ydl.extract_info(url, download=False))
+            if isinstance(info, dict):
+                info["tagged_accounts"] = tagged
+            return info
     except yt_dlp.utils.DownloadError as e:
         raise NotFetched(detail_for(e))
+
+
+def _watch_tags(ydl):
+    """
+    A list that fills with the reel's tagged accounts while yt-dlp reads it, so
+    no second request to Instagram is needed. It hooks a private yt-dlp method
+    (the version is pinned); if that ever changes, the list stays empty and the
+    reel is read as before.
+    """
+    found = []
+    try:
+        ie = ydl.get_info_extractor("Instagram")
+        original = ie._extract_product
+    except Exception:  # noqa: BLE001 - tags are extra; the reel matters more
+        return found
+
+    def with_tags(product, *args, **kwargs):
+        try:
+            found[:] = tagged_accounts(product)
+        except Exception:  # noqa: BLE001
+            pass
+        return original(product, *args, **kwargs)
+
+    ie._extract_product = with_tags
+    return found
+
+
+def fetch_picture(url, path):
+    """One small JPEG from Instagram's CDN to `path`; True when saved. No redirects, no cookies, PIC_MAX_BYTES at most."""
+    from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    if not host_ok(url):
+        return False
+    try:
+        with build_opener(NoRedirect).open(Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=PIC_TIMEOUT_S) as res:
+            data = res.read(PIC_MAX_BYTES + 1)
+    except Exception:  # noqa: BLE001 - no picture is fine, the handle still counts
+        return False
+    if len(data) > PIC_MAX_BYTES or not data.startswith(b"\xff\xd8\xff"):
+        return False
+    with open(path, "wb") as fh:
+        fh.write(data)
+    return True
+
+
+def fetch_pictures(urls, out_dir, picture=fetch_picture, total_s=PICS_TOTAL_S):
+    """
+    {url number: path} for the pictures saved within total_s, all together. They
+    run in a side thread that is left behind when the time is up, so nothing
+    slow (name lookup, connecting, a file that trickles in) can hold the reel.
+    """
+    saved, stop = {}, threading.Event()
+
+    def work():
+        for i, url in enumerate(urls):
+            if stop.is_set():
+                return
+            path = os.path.join(out_dir, f"account-{i}.jpg")
+            try:
+                if picture(url, path):
+                    saved[i] = path
+            except Exception:  # noqa: BLE001 - no picture is fine, the handle still counts
+                pass
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(total_s)
+    stop.set()
+    return dict(saved)
 
 
 def ydl_download(info, format_id, out_dir, name):
@@ -394,7 +514,8 @@ def _remove(paths):
 
 def run(inp, out_dir, deps=None):
     """Fetch one reel. `deps` replaces the engines in tests: extract, download, frames, audio."""
-    d = {"extract": ydl_extract, "download": ydl_download, "frames": cut_frames, "audio": cut_audio, "length": media_seconds}
+    d = {"extract": ydl_extract, "download": ydl_download, "frames": cut_frames, "audio": cut_audio, "length": media_seconds,
+         "picture": fetch_picture}
     d.update(deps or {})
     url = reel_url(inp)
     try:
@@ -406,7 +527,7 @@ def run(inp, out_dir, deps=None):
             entries = [e for e in (info.get("entries") or []) if isinstance(e, dict) and e.get("formats")]
             if not entries:
                 raise NotFetched("no_video")
-            info = entries[0]
+            info = {**entries[0], "tagged_accounts": info.get("tagged_accounts")}
         duration = info.get("duration")
         stated = isinstance(duration, (int, float)) and duration > 0
         # Instagram often states no length (Box 2, 29 Nov 2026). Then the time
@@ -452,6 +573,11 @@ def run(inp, out_dir, deps=None):
             pass
     caption = info.get("description")
     caption = caption[:CAPTION_MAX] if isinstance(caption, str) and caption.strip() else None
+    listed = list_accounts(info.get("tagged_accounts"), caption)
+    with_pic = [a for a in listed if a["pic_url"]][:PICS_MAX]
+    saved = fetch_pictures([a["pic_url"] for a in with_pic], out_dir, d["picture"])
+    pics = {a["handle"]: saved.get(i) for i, a in enumerate(with_pic)}
+    accounts = [{"handle": a["handle"], "name": a["name"], "source": a["source"], "pic": pics.get(a["handle"])} for a in listed]
     uploader = info.get("channel") or info.get("uploader_id") or info.get("uploader")
     return {
         "fetched": True,
@@ -460,6 +586,7 @@ def run(inp, out_dir, deps=None):
         "uploader": uploader[:100] if isinstance(uploader, str) else None,
         "frames": frames,
         "audio": audio,
+        "accounts": accounts,
         "detail": None,
     }
 
