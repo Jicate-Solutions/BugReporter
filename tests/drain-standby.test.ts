@@ -143,4 +143,13 @@ describe('jicate-ai-drain as a main worker is unchanged', () => {
     expect(usage.account).toBe('default');
     expect(log).not.toContain('pausing');
   }, 30_000);
+
+  it('the raw API words of a refused sign-in, with no "API Error" in front, still count as one', async () => {
+    start('401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}', {
+      status: 200,
+      body: { job, account: OWN }
+    });
+    await until(() => completes.length > 0);
+    expect(log).toContain('account default key failed');
+  }, 30_000);
 });

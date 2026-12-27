@@ -222,7 +222,7 @@ export const LIMIT_REPORT_TIMEOUT_MS = 5_000;
 // 401 counts only in the words of a refused request ("API Error: 401 ...",
 // "status code 401", "401 Unauthorized", "401 Invalid bearer token"): a bare 401
 // can be a room, a line or a count in the job's own text.
-const AUTH_FAIL_RE = /failed to authenticate|oauth access token|invalid (?:api key|bearer token)|not logged in|(?:error|status)(?: code)?\W{0,3}401\b|\b401\W{1,3}unauthori[sz]ed/i;
+const AUTH_FAIL_RE = /failed to authenticate|oauth access token|invalid (?:api key|bearer token)|not logged in|authentication_error|(?:error|status)(?: code)?\W{0,3}401\b|\b401\W{1,3}unauthori[sz]ed/i;
 // Claude's own words for a sign-in it will not use, beyond AUTH_FAIL_RE. Read
 // only for a standby, and only in an error that came from Claude.
 const STANDBY_REFUSED_RE = /^claude (?:failed|error): .*(?:organi[sz]ation has disabled|please run \/login|authentication_error)/is;
