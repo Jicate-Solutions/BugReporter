@@ -1,5 +1,9 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "app/api/internal/ai-engine/lane-key/route.ts": { "regions": ["bom1"] },
+    "app/api/internal/ai-engine/account-limit/route.ts": { "regions": ["bom1"] }
+  },
   "crons": [
     {
       "path": "/api/cron/generate-embeddings",
