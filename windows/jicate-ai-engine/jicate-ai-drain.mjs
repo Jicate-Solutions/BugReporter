@@ -219,7 +219,10 @@ const RATE_LIMIT_RE = /rate.?limit|usage limit|hit your [a-z0-9 -]{0,20}limit|re
 // "overloaded", a bare 429 or "too many requests" is a hiccup, never reported.
 export const PLAN_LIMIT_RE = /usage limit|(?:hit|reached) your (?![a-z0-9 -]{0,20}\b(?:context|turns?|tokens?)\b)[a-z0-9 -]{0,20}limit|(?:weekly|session|5-hour) limit(?: reached|\W{0,3}resets)|limit reached\|\d{10}\b/i;
 export const LIMIT_REPORT_TIMEOUT_MS = 5_000;
-const AUTH_FAIL_RE = /failed to authenticate|oauth access token|invalid api key|not logged in|\b401\b/i;
+// 401 counts only in the words of a refused request ("API Error: 401 ...",
+// "status code 401", "401 Unauthorized", "401 Invalid bearer token"): a bare 401
+// can be a room, a line or a count in the job's own text.
+const AUTH_FAIL_RE = /failed to authenticate|oauth access token|invalid (?:api key|bearer token)|not logged in|authentication_error|(?:error|status)(?: code)?\W{0,3}401\b|\b401\W{1,3}unauthori[sz]ed/i;
 // Claude's own words for a sign-in it will not use, beyond AUTH_FAIL_RE. Read
 // only for a standby, and only in an error that came from Claude.
 const STANDBY_REFUSED_RE = /^claude (?:failed|error): .*(?:organi[sz]ation has disabled|please run \/login|authentication_error)/is;

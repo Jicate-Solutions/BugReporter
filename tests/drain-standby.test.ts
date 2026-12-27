@@ -93,6 +93,30 @@ describe('jicate-ai-drain as a standby', () => {
     30_000
   );
 
+  it.each([
+    'API Error: 401 {"type":"error","error":{"type":"x","message":"no"}}',
+    'Request failed with status code 401',
+    '401 Unauthorized',
+    '401 Invalid bearer token'
+  ])('a 401 in the words of a refused sign-in (%s) still pauses it', async (words) => {
+    start(words, forStandby);
+    await until(() => completes.length > 0);
+    await settle();
+    expect(claims).toBe(1);
+    expect(completes[0]).toMatchObject({ auth_failed: true });
+  }, 30_000);
+
+  it.each(['Room 401 is not in the list', 'the answer stopped at line 401 of 900'])(
+    'the number 401 in other words (%s) is an ordinary failure: it goes on claiming',
+    async (words) => {
+      start(words, forStandby);
+      await until(() => claims >= 3);
+      expect(completes[0]).not.toHaveProperty('auth_failed');
+      expect(log).not.toContain('pausing');
+    },
+    30_000
+  );
+
   it('any other failure is reported as before, and it goes on claiming', async () => {
     start('something broke', forStandby);
     await until(() => claims >= 3);
@@ -118,5 +142,14 @@ describe('jicate-ai-drain as a main worker is unchanged', () => {
     expect(completes[0]).toMatchObject({ job_id: 'j1', error: `claude error: ${LOGIN}`, retry: true, rate_limited: false });
     expect(usage.account).toBe('default');
     expect(log).not.toContain('pausing');
+  }, 30_000);
+
+  it('the raw API words of a refused sign-in, with no "API Error" in front, still count as one', async () => {
+    start('401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}', {
+      status: 200,
+      body: { job, account: OWN }
+    });
+    await until(() => completes.length > 0);
+    expect(log).toContain('account default key failed');
   }, 30_000);
 });
