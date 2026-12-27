@@ -40,6 +40,8 @@
  * values on them: a plan name and a start date where those are still empty
  * (they stay until an admin corrects them in the editor), and a wrong paid
  * extra use on/off (the next Mac reading for that account puts it right).
+ * Since 1 Dec 2026 it can also say which account the Mac is signed in to (shown
+ * on the accounts card only; the next push puts it right).
  * It cannot touch the fee, the billing day or the note. Revoke by setting
  * revoked_at.
  *

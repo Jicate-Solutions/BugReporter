@@ -43,6 +43,10 @@
  * numbers), its subscription goes on its own as { label, source, subscription }
  * with no usage numbers and no read time: the Tower updates the subscription
  * fields only and stores no reading for it.
+ * The same when that account is not in the cache at all (26 Dec 2026): without it
+ * the Tower would go on showing this Mac on the account it left. Only for an
+ * address of a domain the cache has, whose name no address in the cache shares:
+ * any other could be taken for a Tower account of the same name.
  *
  * Settings (environment):
  *   QC_PATH            the cache (default ~/.config/obsidian/v5-quota-cache.json)
@@ -161,7 +165,8 @@ export function masked(text) {
  * was held back because two addresses in the cache share that label: the
  * Tower could not tell which of the two it belongs to. When that account is in
  * the cache but has no reading to send, its subscription is sent alone, with
- * no usage numbers (the skipped reading stays skipped).
+ * no usage numbers (the skipped reading stays skipped). So is that of an
+ * account the cache does not hold, when its name cannot be mistaken.
  */
 export function buildReadings(cache, now, signedIn = null) {
   const send = [];
@@ -210,6 +215,12 @@ export function buildReadings(cache, now, signedIn = null) {
   if (signedInLabel && !signedInSent) {
     if (owners.get(signedInLabel).size > 1) withheld.push(signedInLabel);
     else send.push({ label: signedInLabel, source: 'mac', subscription: signedIn.subscription });
+  }
+  if (signedIn && !signedInLabel) {
+    const label = labelOf(signedIn.email);
+    const domainOf = (email) => String(email).trim().toLowerCase().split('@')[1];
+    const known = Object.keys(cache?.accounts ?? {}).some((e) => domainOf(e) && domainOf(e) === domainOf(signedIn.email));
+    if (label && known && !owners.has(label)) send.push({ label, source: 'mac', subscription: signedIn.subscription });
   }
   return { send, skipped, withheld };
 }
