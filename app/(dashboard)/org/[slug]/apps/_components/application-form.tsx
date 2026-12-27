@@ -187,7 +187,16 @@ export function ApplicationForm({
   };
 
   const handleSubmit = async (values: ApplicationFormValues) => {
-    await onSubmit(values);
+    // The save replaces the whole `settings` column, and zod has dropped every
+    // settings.ai key this form does not know (media_hosts, runs_per_minute, and
+    // any added later). Start from the stored ai settings, then apply the edits.
+    await onSubmit({
+      ...values,
+      settings: {
+        ...values.settings,
+        ai: { ...application?.settings?.ai, ...values.settings.ai }
+      }
+    });
   };
 
   return (
