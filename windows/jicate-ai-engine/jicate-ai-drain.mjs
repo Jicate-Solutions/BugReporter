@@ -151,6 +151,11 @@ const SANDBOX    = process.env.SANDBOX || join(tmpdir(), 'jicate-ai-sandbox');
 // is picked up within about a minute (Director, 2026-12-16). It used to double
 // up to 30 min.
 const RATE_LIMIT_PAUSE_MS = 60_000;
+// A STANDBY worker (the Control Tower says so in the claim reply) only has this
+// box's own sign-in. When Claude refuses that, it hands the job back uncounted
+// and asks for no more jobs for this long, so it does not keep taking the jobs
+// it should rescue. A restart ends the pause; then one job shows if it works.
+const STANDBY_AUTH_PAUSE_MS = 30 * 60_000;
 const ACCOUNTS_DIR = process.env.ACCOUNTS_DIR || resolve(HERE, 'accounts');
 const LABEL_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 // After an account hits its limit, skip it for 30 min; after its key fails, 6 h.
@@ -215,6 +220,9 @@ const RATE_LIMIT_RE = /rate.?limit|usage limit|hit your [a-z0-9 -]{0,20}limit|re
 export const PLAN_LIMIT_RE = /usage limit|(?:hit|reached) your (?![a-z0-9 -]{0,20}\b(?:context|turns?|tokens?)\b)[a-z0-9 -]{0,20}limit|(?:weekly|session|5-hour) limit(?: reached|\W{0,3}resets)|limit reached\|\d{10}\b/i;
 export const LIMIT_REPORT_TIMEOUT_MS = 5_000;
 const AUTH_FAIL_RE = /failed to authenticate|oauth access token|invalid api key|not logged in|\b401\b/i;
+// Claude's own words for a sign-in it will not use, beyond AUTH_FAIL_RE. Read
+// only for a standby, and only in an error that came from Claude.
+const STANDBY_REFUSED_RE = /^claude (?:failed|error): .*(?:organi[sz]ation has disabled|please run \/login|authentication_error)/is;
 // Short reason for the log when an account is skipped: the error's first 160
 // chars with anything key-like removed (sk-ant-... and any 32+ char run of
 // base64/hex-like characters). Never the key itself.
@@ -1088,6 +1096,7 @@ async function drainOnce() {
     // Keys never reach the log or the server, even in a raw CLI error.
     const msg = String(e?.message || e).replace(/sk-ant-[A-Za-z0-9_\-+/=]*/gi, '[redacted]').slice(0, 900);
     logErr(`FAIL ${job.job_id}: ${msg}${e?.rateLimited ? ' RATE-LIMITED' : ''}`);
+    const signInRefused = account?.standby === true && (Boolean(e?.authFailed) || (!e?.rateLimited && STANDBY_REFUSED_RE.test(msg)));
     // Report it so the ledger records the failed run and the job is retried
     // (the server gives up after 3 attempts).
     await post('/api/internal/ai-engine/complete', {
@@ -1095,9 +1104,12 @@ async function drainOnce() {
       // A reel job is never refunded for a limit: every new try fetches the
       // reel again, so it keeps the usual 3 tries (3 fetches) at most.
       rate_limited: Boolean(e?.rateLimited) && kind !== REEL_KIND,
+      // Only ever sent by a standby: the try is not counted, reel jobs included
+      // (the pause below keeps their extra fetches few).
+      ...(signInRefused ? { auth_failed: true } : {}),
       usage: { ...(e?.usage || {}), ...(e?.account ? { account: e.account } : {}), duration_ms: Date.now() - started },
     }).catch((e2) => logErr(`release failed: ${String(e2?.message || e2).slice(0, 200)}`));
-    return { worked: true, rateLimited: Boolean(e?.rateLimited) };
+    return { worked: true, rateLimited: Boolean(e?.rateLimited), signInRefused };
   } finally {
     if (jobDir) {
       try { rmSync(jobDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch (e) { logErr(`could not delete ${jobDir}: ${String(e?.message || e).slice(0, 120)}`); }
@@ -1231,7 +1243,10 @@ async function main() {
       log(`alive ok runner=${RUNNER}`);
       lastAlive = Date.now();
     }
-    if (outcome.rateLimited) {
+    if (outcome.signInRefused) {
+      logErr(`this box's own Claude sign-in is refused; standby pausing ${STANDBY_AUTH_PAUSE_MS / 60_000} min. Sign in to Claude on this box.`);
+      await new Promise((r) => setTimeout(r, STANDBY_AUTH_PAUSE_MS));
+    } else if (outcome.rateLimited) {
       log(`pausing ${RATE_LIMIT_PAUSE_MS / 1000}s after a rate limit`);
       await new Promise((r) => setTimeout(r, RATE_LIMIT_PAUSE_MS));
     } else if (!outcome.worked) {

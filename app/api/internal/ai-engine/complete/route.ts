@@ -10,6 +10,8 @@
  *                                              account in usage.account is marked full at
  *                                              once (lib/ai-engine/account-limit.ts), so
  *                                              "auto" moves to the next account
+ *   { ..., auth_failed: true }                 a standby worker's own sign-in was refused: re-queued
+ *                                              without using up a try. Ignored from any other worker
  *   usage = { model_id?, account?, limits?, input_tokens?, output_tokens?, duration_ms?,
  *             api_cost_usd?, cache_read_tokens?, cache_write_tokens? }
  *
@@ -25,7 +27,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { createAdminClient } from '@/lib/supabase/admin';
-import { checkEngineRunnerAuth } from '@/lib/ai-engine/runner-auth';
+import { checkEngineRunnerAuth, isStandbyRunner } from '@/lib/ai-engine/runner-auth';
 import { readSpecForJob, shapeResult } from '@/lib/ai-engine/engine';
 import { PROBE_JOB_TYPE } from '@/lib/ai-engine/accounts';
 import { legacyUsageParams, usageParams, usageSchema } from '@/lib/ai-engine/usage';
@@ -41,6 +43,7 @@ const bodySchema = z.object({
   error: z.string().max(5_000).optional(),
   retry: z.boolean().optional(),
   rate_limited: z.boolean().optional(),
+  auth_failed: z.boolean().optional(),
   usage: usageSchema.optional()
 });
 
@@ -90,7 +93,10 @@ export async function POST(request: NextRequest) {
   if (isProbe) retry = false;
 
   // Before completing, so a limit-reached try can never be the one that fails the job.
-  if (!ok && retry && body.rate_limited) await refundAttempt(admin, body.job_id, runner);
+  // The same for a standby whose own sign-in is refused: it only takes jobs that
+  // have already waited, so without this it would use up all 3 tries of each one.
+  const notTheJobsFault = body.rate_limited || (body.auth_failed && isStandbyRunner(runner));
+  if (!ok && retry && notTheJobsFault) await refundAttempt(admin, body.job_id, runner);
 
   const base = { p_job_id: body.job_id, p_runner: runner, p_ok: ok, p_result: result, p_error: error, p_retry: retry };
   let { data, error: rpcError } = await admin.rpc('fn_ai_engine_complete', { ...base, ...usageParams(body.usage) });
@@ -117,7 +123,11 @@ export async function POST(request: NextRequest) {
   if (body.usage?.account && !isProbe) {
     await admin.from('ai_runners').update({ account_in_use: body.usage.account }).eq('name', runner);
   }
-  if (body.usage?.account && body.usage.limits) {
+  // "default" is one shared row that stands for every box's own sign-in, and
+  // "auto" may choose it. A standby's reading is of ITS box, so it is not stored:
+  // it could move the main workers onto their own box's sign-in.
+  const othersReading = isStandbyRunner(runner) && body.usage?.account === 'default';
+  if (body.usage?.account && body.usage.limits && !othersReading) {
     await recordAccountUsage(admin, body.usage.account, body.usage.limits, runner);
   }
   // After the reading, so the run's own (still 99%) reading never undoes the mark.
@@ -133,7 +143,7 @@ export async function POST(request: NextRequest) {
 }
 
 /**
- * A "limit reached" try is not the job's fault, so it should not count as one
+ * A "limit reached" try (or a standby's refused sign-in) is not the job's fault, so it should not count as one
  * of its 3 strikes. The claim added one to attempts; take it back. Guarded on
  * the value read, so a concurrent claim is never undone.
  */

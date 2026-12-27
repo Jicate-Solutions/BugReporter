@@ -228,10 +228,7 @@ export async function claimEngineJob(
     ({ data, error } = await admin.rpc('fn_ai_engine_claim', { p_runner: runner }));
   }
   if (error) throw new Error(`claim failed: ${error.message}`);
-  const envelope = data as {
-    job: { id: string; job_type: string; app_slug?: string; attempts: number; payload: unknown } | null;
-    spec: (EngineSpec & { runner_kind?: string }) | null;
-  } | null;
+  const envelope = data as { job: RawJob | null; spec: RawSpec | null } | null;
   // The envelope is {job, spec}. Reading anything else (data[0].id, data.id)
   // makes a runner idle forever while looking healthy — the Max lane learned
   // that the hard way.
@@ -242,7 +239,15 @@ export async function claimEngineJob(
   // select('*'): a column the database does not have yet reads as missing,
   // instead of failing the whole read.
   const { data: t } = await admin.from('ai_tasks').select('*').eq('job_type', job.job_type).maybeSingle();
-  const row = (t ?? null) as { effort?: string | null; runner_kind?: string | null; tools?: unknown } | null;
+  return toClaimedJob(job, spec, (t ?? null) as RawTaskExtras | null);
+}
+
+type RawJob = { id: string; job_type: string; app_slug?: string; attempts: number; payload: unknown };
+type RawSpec = EngineSpec & { runner_kind?: string };
+type RawTaskExtras = { effort?: string | null; runner_kind?: string | null; tools?: unknown };
+
+/** What the worker is sent for a job it holds. `row` = the task's ai_tasks row. */
+export function toClaimedJob(job: RawJob, spec: RawSpec, row: RawTaskExtras | null): ClaimedEngineJob {
   const kindRaw = spec.runner_kind ?? row?.runner_kind ?? CLAUDE_KIND;
   const runner_kind = typeof kindRaw === 'string' && RUNNER_KIND_RE.test(kindRaw) ? kindRaw : CLAUDE_KIND;
   // Only a check job the Control Tower itself queued may choose its account.
