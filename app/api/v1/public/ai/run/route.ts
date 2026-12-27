@@ -4,7 +4,10 @@
  * POST /api/v1/public/ai/run                 Enqueue a task → 202 { job_id }
  * GET  /api/v1/public/ai/run?job_id=…        Poll status/result (own jobs only)
  *
- * Auth: the app's existing X-API-Key (same key as bug reporting).
+ * Auth: the app's existing X-API-Key (same key as bug reporting), PLUS the
+ * server-only X-Server-Key for every app except the seven listed in
+ * lib/ai/ai-door-server-key.ts (2026-12-18: a browser-visible key alone must
+ * not start AI jobs). Checked first, before the rate limit and the body.
  * Gating (per Director decisions 2026-07-16):
  *   1. settings.ai.enabled must be true for the app  → else 403 ai_not_enabled
  *   2. task must be in settings.ai.allowed_tasks     → else 403 task_not_permitted
@@ -41,6 +44,7 @@ import {
   createApiSuccessResponse
 } from '@/lib/middleware/api-key-auth';
 import { AI_TASK_KEYS } from '@/lib/ai/tasks';
+import { aiDoorServerKeyRefusal } from '@/lib/ai/ai-door-server-key';
 import { createAdminClient } from '@/lib/supabase/admin';
 import {
   enqueueEngineJob,
@@ -116,6 +120,10 @@ export async function OPTIONS() {
 // ─── POST — enqueue a task ──────────────────────────────────────────────────
 
 export const POST = withApiKeyAuth(async (request: NextRequest, context) => {
+  // Server key first: a caller without it uses none of the app's rate limit.
+  const noServerKey = await aiDoorServerKeyRefusal(request, context.application);
+  if (noServerKey) return noServerKey;
+
   // Per-app throttle, before any body parsing or enqueue. GET polling is
   // deliberately NOT limited: an SDK polls every few seconds while a job runs.
   // An app may carry its own limit in settings.ai.runs_per_minute (1-1000).
@@ -344,6 +352,10 @@ export const POST = withApiKeyAuth(async (request: NextRequest, context) => {
 // ─── GET — poll status/result ───────────────────────────────────────────────
 
 export const GET = withApiKeyAuth(async (request: NextRequest, context) => {
+  // Results are the app's data: the same server key rule as POST.
+  const noServerKey = await aiDoorServerKeyRefusal(request, context.application);
+  if (noServerKey) return noServerKey;
+
   const jobId = new URL(request.url).searchParams.get('job_id') ?? '';
   if (!UUID_RE.test(jobId)) {
     return createApiErrorResponse('BAD_REQUEST', 'job_id (uuid) is required.', 400);

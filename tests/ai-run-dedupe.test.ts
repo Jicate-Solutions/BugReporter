@@ -6,6 +6,8 @@ import { NextRequest } from 'next/server';
 const TASK = 'test.task';
 const door = vi.hoisted(() => ({ jobs: new Map<string, string>(), keys: [] as unknown[], made: 0 }));
 
+// The server-key rule is tested in ai-door-server-key.test.ts; off here.
+vi.mock('@/lib/ai/ai-door-server-key', () => ({ aiDoorServerKeyRefusal: async () => null }));
 vi.mock('@/lib/middleware/api-key-auth', async (orig) => ({
   ...(await orig<typeof import('@/lib/middleware/api-key-auth')>()),
   withApiKeyAuth: (handler: (r: NextRequest, c: unknown) => Promise<Response>) => (r: NextRequest) =>

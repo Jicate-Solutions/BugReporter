@@ -34,6 +34,9 @@ export interface UseAiTaskResult<TResult = unknown> {
  * given to BugReporterProvider. Works even when the provider's widget is
  * switched off (`enabled={false}`); only the key and URL are needed.
  *
+ * Only for apps the platform does not ask a server key of; any other app gets
+ * `rejected` with `SERVER_KEY_REQUIRED` (see the README).
+ *
  * If `run` is called again before the first finishes, only the newest run
  * updates the hook's state (both promises still resolve).
  */

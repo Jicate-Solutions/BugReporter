@@ -167,7 +167,16 @@ Track and reward top bug reporters:
 
 ## 🤖 AI Tasks (NEW in v1.4.0)
 
-Your app can run its **approved AI tasks** on the JICATE AI boxes with the same API key it already uses for bug reports. No extra key, no AI provider account.
+Your app can run its **approved AI tasks** on the JICATE AI boxes. No AI provider account is needed, but **a server key is**, on top of the API key you use for bug reports.
+
+### Which way your app must call
+
+| Your app | How to run AI tasks |
+|---|---|
+| Any app, unless told otherwise | From **your own server**, with both keys: see [From your own server](#from-your-own-server-with-the-server-key) |
+| One of the few apps that had AI before the server key was required | `useAiTask()` and `runAiTask()` keep working with the API key alone, until the platform admin moves your app to a server key |
+
+This SDK never sends the server key, because it runs in browsers. So for every other app `useAiTask()` and `runAiTask()` come back `rejected` with `SERVER_KEY_REQUIRED` (401), also when you call them on a server.
 
 ### Before you start
 
@@ -175,7 +184,36 @@ Your app can run its **approved AI tasks** on the JICATE AI boxes with the same 
 - **Answers are queued, not instant.** A run waits its turn behind other work. Expect anything from a few seconds to a few minutes. The helper waits up to 3 minutes by default, then returns `timeout` (the job may still finish later).
 - **Rate limit:** 30 new runs a minute per app (checking on a running job is not counted). Over the limit you get `RATE_LIMIT_EXCEEDED` with the seconds to wait. The helper does not retry for you.
 
+### From your own server, with the server key
+
+Ask the platform admin for your app's server key (it starts with `brs_`). Keep it in a server-only environment variable. Never put it in a `NEXT_PUBLIC_` variable, in browser code or in the SDK's settings.
+
+```ts
+// Server code only (an API route or a server action).
+const door = `${process.env.NEXT_PUBLIC_BUG_REPORTER_API_URL}/api/v1/public/ai/run`;
+const headers = {
+  'Content-Type': 'application/json',
+  'X-API-Key': process.env.NEXT_PUBLIC_BUG_REPORTER_API_KEY!,
+  'X-Server-Key': process.env.BUG_REPORTER_SERVER_KEY!,
+};
+
+// 1. Queue the task: 202 with { success: true, data: { job_id } }
+const queued = await fetch(door, {
+  method: 'POST',
+  headers,
+  body: JSON.stringify({ task: 'leak.coach', payload: { question: '…' } }),
+}).then((r) => r.json());
+if (!queued.success) throw new Error(queued.error.code);
+
+// 2. Ask again every few seconds until data.status is 'done' (data.result) or 'error' (data.error)
+const answer = await fetch(`${door}?job_id=${queued.data.job_id}`, { headers }).then((r) => r.json());
+```
+
+Check who is asking in your own route before you call the door: whoever can reach that route can use your app's AI runs.
+
 ### In a React component: `useAiTask()`
+
+Only for apps that work without a server key (see the table above).
 
 Inside `BugReporterProvider` the hook uses the provider's `apiKey` and `apiUrl`. It works even when the bug widget is switched off with `enabled={false}`.
 
@@ -207,7 +245,7 @@ export function CoachButton() {
 
 ### Anywhere else: `runAiTask()`
 
-A plain async function, no React needed. Pass the key and URL yourself.
+A plain async function, no React needed. Pass the API key and URL yourself. Like the hook, only for apps that work without a server key.
 
 ```ts
 import { runAiTask } from '@jicate-solutions/bug-reporter-sdk';
@@ -234,6 +272,8 @@ It returns `{ status, result, error, job_id }` and does not throw for refusals, 
 | `done` | — | `result` holds the answer | Use it |
 | `error` | `job_failed` | The task ran and failed; `error.message` says why | Show a friendly message, maybe retry |
 | `timeout` | `timeout` | No answer within `timeoutMs`; `job_id` is kept | Try again later or raise `timeoutMs` |
+| `rejected` | `SERVER_KEY_REQUIRED` (401) | Your app needs the server key, which this SDK does not send | Call the door [from your own server](#from-your-own-server-with-the-server-key) |
+| `rejected` | `INVALID_SERVER_KEY` (401) | Only on calls from your own server: the server key is wrong, or none was issued for your app yet | Ask the platform admin |
 | `rejected` | `ai_not_enabled` (403) | AI is not switched on for this app | Ask the platform admin |
 | `rejected` | `task_not_permitted` (403) | This task is not on your app's approved list | Ask the platform admin to add it |
 | `rejected` | `task_switched_off` (503) | The task is paused on the platform | Try later |
@@ -475,7 +515,7 @@ Complete payload sent to platform with all context data.
 ## 📄 Changelog
 
 ### v1.4.0
-- 🤖 AI tasks: `runAiTask()` and `useAiTask()` run your app's approved AI tasks with the bug reporter API key
+- 🤖 AI tasks: `runAiTask()` and `useAiTask()` run your app's approved AI tasks (most apps need a server key and call from their own server instead, see AI Tasks)
 
 ### v1.3.0 (2026-01-02)
 - ✨ **NEW:** File attachment support (up to 5 files, 10MB each)

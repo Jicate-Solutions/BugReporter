@@ -411,11 +411,15 @@ export function ApplicationForm({
               <div className='space-y-1 leading-none'>
                 <FormLabel>Enable AI (₹0 Max lane)</FormLabel>
                 <FormDescription>
-                  When ON, this app may run the AI tasks ticked below using its
-                  existing API key — jobs queue behind MyJKKN&apos;s own work
-                  and run at ₹0 on the Max lane. When OFF (default), AI calls
-                  return <code>ai_not_enabled</code>. Bug reporting is
-                  unaffected either way.
+                  When ON, this app may run the AI tasks ticked below — jobs
+                  queue behind MyJKKN&apos;s own work and run at ₹0 on the Max
+                  lane. The API key alone is not enough: the app&apos;s own
+                  server must also send its server key (
+                  <code>X-Server-Key</code>), issued by a platform admin. Only
+                  the few apps that had AI before this rule work without it.
+                  When OFF (default), AI calls return{' '}
+                  <code>ai_not_enabled</code>. Bug reporting is unaffected
+                  either way.
                 </FormDescription>
               </div>
             </FormItem>
