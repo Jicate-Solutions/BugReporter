@@ -93,6 +93,30 @@ describe('jicate-ai-drain as a standby', () => {
     30_000
   );
 
+  it.each([
+    'API Error: 401 {"type":"error","error":{"type":"x","message":"no"}}',
+    'Request failed with status code 401',
+    '401 Unauthorized',
+    '401 Invalid bearer token'
+  ])('a 401 in the words of a refused sign-in (%s) still pauses it', async (words) => {
+    start(words, forStandby);
+    await until(() => completes.length > 0);
+    await settle();
+    expect(claims).toBe(1);
+    expect(completes[0]).toMatchObject({ auth_failed: true });
+  }, 30_000);
+
+  it.each(['Room 401 is not in the list', 'the answer stopped at line 401 of 900'])(
+    'the number 401 in other words (%s) is an ordinary failure: it goes on claiming',
+    async (words) => {
+      start(words, forStandby);
+      await until(() => claims >= 3);
+      expect(completes[0]).not.toHaveProperty('auth_failed');
+      expect(log).not.toContain('pausing');
+    },
+    30_000
+  );
+
   it('any other failure is reported as before, and it goes on claiming', async () => {
     start('something broke', forStandby);
     await until(() => claims >= 3);
