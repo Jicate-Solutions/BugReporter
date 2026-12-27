@@ -27,7 +27,7 @@ import { SettingsToggleRow } from './settings-toggle-row';
 
 interface AnnotationCardProps {
   application: Application;
-  onSaved?: () => void;
+  onSaved?: (saved: Application) => void;
 }
 
 /**
@@ -39,19 +39,27 @@ interface AnnotationCardProps {
  * this one switch, the widget through /api/v1/public/config.
  */
 export function AnnotationCard({ application, onSaved }: AnnotationCardProps) {
-  const initial = getAnnotationConfig(application.settings);
+  const stored = getAnnotationConfig(application.settings);
   const portal = getBugPortalConfig(application.settings);
 
-  const [enabled, setEnabled] = useState(initial.enabled);
-  const [tools, setTools] = useState<AnnotationTool[]>(initial.tools);
+  // Only what the user changed here; everything else shows what is stored.
+  const [edits, setEdits] = useState<{
+    enabled?: boolean;
+    tools?: AnnotationTool[];
+  }>({});
+  const { enabled, tools } = { ...stored, ...edits };
   const [saving, setSaving] = useState(false);
 
   const toggleTool = (tool: AnnotationTool, on: boolean) =>
-    setTools((current) =>
-      on
-        ? ANNOTATION_TOOLS.filter((t) => t === tool || current.includes(t))
-        : current.filter((t) => t !== tool)
-    );
+    setEdits((e) => {
+      const current = e.tools ?? stored.tools;
+      return {
+        ...e,
+        tools: on
+          ? ANNOTATION_TOOLS.filter((t) => t === tool || current.includes(t))
+          : current.filter((t) => t !== tool),
+      };
+    });
 
   const handleSave = async () => {
     if (enabled && tools.length === 0) {
@@ -61,26 +69,23 @@ export function AnnotationCard({ application, onSaved }: AnnotationCardProps) {
 
     setSaving(true);
     try {
-      // Merge, never replace. `settings` is a single JSONB column, so writing a
-      // bare { annotation } would wipe allowed_domains, the AI config, and the
-      // whole Bug Status Portal setup alongside it.
-      const nextSettings: Application['settings'] = {
-        ...(application.settings || {}),
-        annotation: {
-          enabled,
-          tools,
-        },
-      };
-
-      await ApplicationClientService.updateApplication({
+      // Changes only this card's own part of the settings stored right now.
+      const saved = await ApplicationClientService.updateApplication({
         id: application.id,
-        settings: nextSettings,
+        changeSettings: (current) => ({
+          ...current,
+          annotation: { ...current.annotation, ...edits },
+        }),
       });
 
       toast.success(
-        enabled ? 'Screenshot annotation enabled' : 'Screenshot annotation disabled'
+        getAnnotationConfig(saved.settings).enabled
+          ? 'Screenshot annotation enabled'
+          : 'Screenshot annotation disabled'
       );
-      onSaved?.();
+      onSaved?.(saved);
+      // Keep anything changed while the save was running.
+      setEdits((now) => (now === edits ? {} : now));
     } catch (error) {
       console.error('[AnnotationCard] Save failed:', error);
       toast.error(
@@ -105,7 +110,7 @@ export function AnnotationCard({ application, onSaved }: AnnotationCardProps) {
           </div>
           <Switch
             checked={enabled}
-            onCheckedChange={setEnabled}
+            onCheckedChange={(on) => setEdits((e) => ({ ...e, enabled: on }))}
             aria-label="Enable screenshot annotation"
           />
         </div>

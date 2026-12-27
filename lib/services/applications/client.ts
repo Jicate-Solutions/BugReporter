@@ -4,12 +4,21 @@ import { createClient } from '@/lib/supabase/client';
 import { generateApiKey } from '@/lib/utils/api-key-generator';
 import { AI_TASK_KEYS } from '@/lib/ai/tasks';
 import { getCatalogEntry } from '@/lib/routines/catalog';
+import type { SettingsChange } from './settings';
 import type {
   Application,
   CreateApplicationPayload,
   UpdateApplicationPayload,
   RegenerateApiKeyResponse,
 } from '@boobalan_jkkn/shared';
+
+/**
+ * `settings` is one JSONB column shared by several screens, so an update never
+ * takes a whole settings record, only a change to make to the stored one.
+ */
+export type ApplicationUpdate = Omit<UpdateApplicationPayload, 'settings'> & {
+  changeSettings?: SettingsChange;
+};
 
 export class ApplicationClientService {
   /**
@@ -154,13 +163,31 @@ export class ApplicationClientService {
   }
 
   /**
-   * Update an application
+   * Update an application. With `changeSettings`, the stored settings are read
+   * first; if that read fails, nothing is saved.
    */
-  static async updateApplication(payload: UpdateApplicationPayload): Promise<Application> {
+  static async updateApplication(payload: ApplicationUpdate): Promise<Application> {
     try {
       const supabase = createClient();
 
-      const { id, ...updates } = payload;
+      const { id, changeSettings, ...fields } = payload;
+      const updates: Omit<UpdateApplicationPayload, 'id'> = fields;
+
+      if (changeSettings) {
+        const { data: stored, error: readError } = await supabase
+          .from('applications')
+          .select('settings')
+          .eq('id', id)
+          .single();
+
+        if (readError || !stored) {
+          console.error('[ApplicationClientService] Settings read error:', readError);
+          throw new Error(
+            "Could not read this app's current settings, so nothing was saved. Please try again."
+          );
+        }
+        updates.settings = changeSettings(stored.settings || {});
+      }
 
       const { data, error } = await supabase
         .from('applications')

@@ -31,6 +31,7 @@ import {
   useDeleteApplication,
   useRegenerateApiKey
 } from '@/hooks/applications/use-applications';
+import { applyEdits, formSettings } from '@/lib/services/applications/settings';
 import { useOrganizationContext } from '@/hooks/organizations/use-organization-context';
 import { Trash2, RefreshCw } from 'lucide-react';
 import { useState } from 'react';
@@ -40,10 +41,11 @@ export default function EditApplicationPage() {
   const appSlug = params?.appSlug as string;
 
   const { organization, loading: orgLoading } = useOrganizationContext();
-  const { application, loading: appLoading } = useApplication(
-    organization?.id || '',
-    appSlug
-  );
+  const {
+    application,
+    loading: appLoading,
+    setApplication
+  } = useApplication(organization?.id || '', appSlug);
   const { updateApplication, updating } = useUpdateApplication();
   const { deleteApplication, deleting } = useDeleteApplication(
     organization?.slug || ''
@@ -101,20 +103,27 @@ export default function EditApplicationPage() {
         <CardContent>
           <ApplicationForm
             application={application}
-            onSubmit={async (values) => {
-              await updateApplication({
+            onSubmit={async ({ settings, ...fields }) => {
+              const saved = await updateApplication({
                 id: application.id,
-                ...values
+                ...fields,
+                changeSettings: (current) =>
+                  applyEdits(
+                    current,
+                    formSettings(application.settings),
+                    formSettings(settings)
+                  )
               });
+              setApplication(saved);
             }}
             submitLabel={updating ? 'Saving...' : 'Save Changes'}
           />
         </CardContent>
       </Card>
 
-      <BugPortalCard application={application} />
+      <BugPortalCard application={application} onSaved={setApplication} />
 
-      <AnnotationCard application={application} />
+      <AnnotationCard application={application} onSaved={setApplication} />
 
       <Card>
         <CardHeader>

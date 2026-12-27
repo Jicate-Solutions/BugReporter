@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
@@ -19,6 +19,7 @@ import { Switch } from '@/components/ui/switch';
 import { Checkbox } from '@/components/ui/checkbox';
 import { AllowedDomainsInput } from './allowed-domains-input';
 import { FALLBACK_AI_TASKS, type AiTask } from '@/lib/ai/tasks';
+import { applyEdits, formSettings } from '@/lib/services/applications/settings';
 import type { Application } from '@boobalan_jkkn/shared';
 
 const applicationFormSchema = z.object({
@@ -57,43 +58,26 @@ const applicationFormSchema = z.object({
         auto_merge_eligible: z.boolean().optional()
       })
       .optional(),
-    // AI door (₹0 Max lane). MUST stay registered in this schema: zod strips
-    // unknown keys, so an unregistered settings.ai would be silently wiped on
-    // every app edit (same reason auto_triage_policy lives here).
+    // AI door (₹0 Max lane). A field added to this form must be registered here
+    // (zod strips unknown keys) and in formSettings(). Settings this form does
+    // not edit need neither: the save leaves them as stored.
     ai: z
       .object({
         enabled: z.boolean().optional(),
         allowed_tasks: z.array(z.string()).optional()
-      })
-      .optional(),
-    // Screenshot annotation. Edited from its own Settings card, NOT from this
-    // form — registered here for the same reason as bug_portal below.
-    annotation: z
-      .object({
-        enabled: z.boolean().optional(),
-        tools: z.array(z.string()).optional()
-      })
-      .optional(),
-    // Bug Status Portal. Edited from its own Settings card, NOT from this form —
-    // but it must still be registered here, for exactly the reason above: this
-    // form submits the whole `settings` object, so an unregistered bug_portal
-    // would be stripped and the app's portal would switch itself off the next
-    // time anyone edited the application's name or URL.
-    bug_portal: z
-      .object({
-        enabled: z.boolean().optional(),
-        allow_reporter_notes: z.boolean().optional(),
-        allow_reporter_reopen: z.boolean().optional(),
-        allow_reporter_status: z.boolean().optional(),
-        require_signature: z.boolean().optional(),
-        webhook_enabled: z.boolean().optional(),
-        webhook_secret: z.string().optional()
       })
       .optional()
   })
 });
 
 type ApplicationFormValues = z.infer<typeof applicationFormSchema>;
+
+const formDefaults = (application?: Application) => ({
+  name: application?.name || '',
+  slug: application?.slug || '',
+  app_url: application?.app_url || '',
+  settings: formSettings(application?.settings)
+});
 
 interface ApplicationFormProps {
   application?: Application;
@@ -144,33 +128,23 @@ export function ApplicationForm({
 
   const form = useForm<ApplicationFormValues>({
     resolver: zodResolver(applicationFormSchema),
-    defaultValues: {
-      name: application?.name || '',
-      slug: application?.slug || '',
-      app_url: application?.app_url || '',
-      settings: {
-        allowed_domains: application?.settings?.allowed_domains || [],
-        webhook_url: application?.settings?.webhook_url || '',
-        github_repo: application?.settings?.github_repo || '',
-        deploy_hook_url: application?.settings?.deploy_hook_url || '',
-        test_credentials_note:
-          application?.settings?.test_credentials_note || '',
-        auto_triage_policy: {
-          auto_merge_eligible:
-            application?.settings?.auto_triage_policy?.auto_merge_eligible ??
-            false
-        },
-        ai: {
-          enabled: application?.settings?.ai?.enabled ?? false,
-          allowed_tasks: application?.settings?.ai?.allowed_tasks || []
-        },
-        // Passed straight through so saving this form preserves whatever the
-        // Bug Status Portal and Screenshot annotation cards have configured.
-        bug_portal: application?.settings?.bug_portal ?? undefined,
-        annotation: application?.settings?.annotation ?? undefined
-      }
-    }
+    defaultValues: formDefaults(application)
   });
+
+  // After any save on the page `application` is the freshly saved row. Show its
+  // values, keeping whatever the user has typed here and not saved yet.
+  const shown = useRef(application);
+  useEffect(() => {
+    if (shown.current === application) return;
+    form.reset(
+      applyEdits(
+        formDefaults(application),
+        formDefaults(shown.current),
+        form.getValues()
+      )
+    );
+    shown.current = application;
+  }, [application, form]);
 
   // Auto-generate slug from name
   const handleNameChange = (name: string) => {
@@ -187,9 +161,9 @@ export function ApplicationForm({
   };
 
   const handleSubmit = async (values: ApplicationFormValues) => {
-    // The save replaces the whole `settings` column, and zod has dropped every
-    // settings.ai key this form does not know (media_hosts, runs_per_minute, and
-    // any added later). Start from the stored ai settings, then apply the edits.
+    // zod has dropped every settings.ai key this form does not know
+    // (media_hosts, runs_per_minute, and any added later). Start from the loaded
+    // ai settings, then apply the edits.
     await onSubmit({
       ...values,
       settings: {

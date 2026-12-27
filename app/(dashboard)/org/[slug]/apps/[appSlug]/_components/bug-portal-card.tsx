@@ -21,13 +21,16 @@ import { Alert, AlertDescription } from '@/components/ui/alert';
 import { createClient } from '@/lib/supabase/client';
 import { ApplicationClientService } from '@/lib/services/applications/client';
 import { getBugPortalConfig } from '@/lib/services/bug-portal/config';
+import type { AppSettings } from '@/lib/services/applications/settings';
 import { SettingsToggleRow } from './settings-toggle-row';
 import type { Application } from '@boobalan_jkkn/shared';
 
 interface BugPortalCardProps {
   application: Application;
-  onSaved?: () => void;
+  onSaved?: (saved: Application) => void;
 }
+
+type PortalSettings = NonNullable<AppSettings['bug_portal']>;
 
 interface DeliveryRow {
   id: string;
@@ -50,17 +53,25 @@ interface DeliveryRow {
 export function BugPortalCard({ application, onSaved }: BugPortalCardProps) {
   const initial = getBugPortalConfig(application.settings);
 
-  const [enabled, setEnabled] = useState(initial.enabled);
-  const [allowNotes, setAllowNotes] = useState(initial.allowReporterNotes);
-  const [allowReopen, setAllowReopen] = useState(initial.allowReporterReopen);
-  const [allowStatus, setAllowStatus] = useState(initial.allowReporterStatus);
-  const [requireSignature, setRequireSignature] = useState(
-    initial.requireSignature
-  );
-  const [webhookEnabled, setWebhookEnabled] = useState(initial.webhookEnabled);
-  const [webhookUrl, setWebhookUrl] = useState(
-    application.settings?.webhook_url || ''
-  );
+  // Only what the user changed here; everything else shows what is stored.
+  const [edits, setEdits] = useState<PortalSettings>({});
+  const edit = (change: PortalSettings) =>
+    setEdits((e) => ({ ...e, ...change }));
+  // The webhook URL is also on the Edit Application form, so it is saved from
+  // here only when it was changed here.
+  const [urlEdit, setUrlEdit] = useState<string | null>(null);
+
+  const {
+    enabled,
+    allowReporterNotes: allowNotes,
+    allowReporterReopen: allowReopen,
+    allowReporterStatus: allowStatus,
+    requireSignature,
+    webhookEnabled,
+  } = getBugPortalConfig({
+    bug_portal: { ...application.settings?.bug_portal, ...edits },
+  });
+  const webhookUrl = urlEdit ?? (application.settings?.webhook_url || '');
   const [saving, setSaving] = useState(false);
   const [copied, setCopied] = useState(false);
   const [deliveries, setDeliveries] = useState<DeliveryRow[]>([]);
@@ -98,34 +109,31 @@ export function BugPortalCard({ application, onSaved }: BugPortalCardProps) {
 
     setSaving(true);
     try {
-      // Merge, never replace. `settings` is a single JSONB column, so writing a
-      // bare { bug_portal } would wipe allowed_domains, the AI config, and
-      // everything else stored alongside it.
-      const nextSettings: Application['settings'] = {
-        ...(application.settings || {}),
-        webhook_url: webhookUrl.trim(),
-        bug_portal: {
-          enabled,
-          allow_reporter_notes: allowNotes,
-          allow_reporter_reopen: allowReopen,
-          allow_reporter_status: allowStatus,
-          require_signature: requireSignature,
-          webhook_enabled: webhookEnabled,
-          webhook_secret:
-            application.settings?.bug_portal?.webhook_secret ||
-            (enabled ? `whsec_${nanoid(32)}` : undefined),
-        },
-      };
-
-      await ApplicationClientService.updateApplication({
+      // Changes only this card's own part of the settings stored right now.
+      const saved = await ApplicationClientService.updateApplication({
         id: application.id,
-        settings: nextSettings,
+        changeSettings: (current) => {
+          const portal: PortalSettings = { ...current.bug_portal, ...edits };
+          if (portal.enabled && !portal.webhook_secret) {
+            portal.webhook_secret = `whsec_${nanoid(32)}`;
+          }
+          return {
+            ...current,
+            ...(urlEdit === null ? {} : { webhook_url: urlEdit.trim() }),
+            bug_portal: portal,
+          };
+        },
       });
 
       toast.success(
-        enabled ? 'Bug Status Portal enabled' : 'Bug Status Portal disabled'
+        getBugPortalConfig(saved.settings).enabled
+          ? 'Bug Status Portal enabled'
+          : 'Bug Status Portal disabled'
       );
-      onSaved?.();
+      onSaved?.(saved);
+      // Keep anything changed while the save was running.
+      setEdits((now) => (now === edits ? {} : now));
+      setUrlEdit((now) => (now === urlEdit ? null : now));
     } catch (error) {
       console.error('[BugPortalCard] Save failed:', error);
       toast.error(
@@ -160,7 +168,7 @@ export function BugPortalCard({ application, onSaved }: BugPortalCardProps) {
           </div>
           <Switch
             checked={enabled}
-            onCheckedChange={setEnabled}
+            onCheckedChange={(on) => edit({ enabled: on })}
             aria-label="Enable Bug Status Portal"
           />
         </div>
@@ -234,14 +242,14 @@ export function BugPortalCard({ application, onSaved }: BugPortalCardProps) {
                 label="Let reporters reply"
                 description="Reporters can post notes on their own bugs. Turn off to make the portal read-only."
                 checked={allowNotes}
-                onChange={setAllowNotes}
+                onChange={(on) => edit({ allow_reporter_notes: on })}
               />
               <SettingsToggleRow
                 id="allow-reopen"
                 label="Let reporters say it's still broken"
                 description="A reporter can push a bug you closed back to Seen, with a required reason. You get an email; the original resolved date is kept. Turn off to own the status outright."
                 checked={allowReopen}
-                onChange={setAllowReopen}
+                onChange={(on) => edit({ allow_reporter_reopen: on })}
                 disabled={!allowNotes}
                 disabledHint="Needs replies turned on — a reopen carries a written reason."
               />
@@ -250,7 +258,7 @@ export function BugPortalCard({ application, onSaved }: BugPortalCardProps) {
                 label="Let reporters set the status"
                 description="Reporters can move their own reports to any status, including Resolved and Won't Fix. Off by default — this lets someone close a report your team has not fixed, and their close date counts towards your typical fix time."
                 checked={allowStatus}
-                onChange={setAllowStatus}
+                onChange={(on) => edit({ allow_reporter_status: on })}
                 disabled={!allowNotes}
                 disabledHint="Needs replies turned on — a status change carries a note."
               />
@@ -259,14 +267,14 @@ export function BugPortalCard({ application, onSaved }: BugPortalCardProps) {
                 label="Require signed links"
                 description="Reject portal links without a valid HMAC signature. Only turn on once your app mints signed links, or the portal will stop opening."
                 checked={requireSignature}
-                onChange={setRequireSignature}
+                onChange={(on) => edit({ require_signature: on })}
               />
               <SettingsToggleRow
                 id="webhook-enabled"
                 label="Send webhooks"
                 description="POST to your endpoint whenever a status changes or a note is added."
                 checked={webhookEnabled}
-                onChange={setWebhookEnabled}
+                onChange={(on) => edit({ webhook_enabled: on })}
               />
             </div>
 
@@ -276,7 +284,7 @@ export function BugPortalCard({ application, onSaved }: BugPortalCardProps) {
                 <Input
                   id="webhook-url"
                   value={webhookUrl}
-                  onChange={(e) => setWebhookUrl(e.target.value)}
+                  onChange={(e) => setUrlEdit(e.target.value)}
                   placeholder="https://your-app.com/api/bug-webhook"
                 />
                 <p className="text-xs text-muted-foreground">
