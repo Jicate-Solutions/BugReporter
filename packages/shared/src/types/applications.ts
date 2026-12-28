@@ -14,6 +14,8 @@ export interface Application {
     github_repo?: string;
     deploy_hook_url?: string;
     test_credentials_note?: string;
+    /** Who gets this app's bug emails. 'none': nobody. Unset: whoever registered the app. */
+    bug_alert_email?: string;
     auto_triage_policy?: {
       auto_merge_eligible?: boolean;
     };
