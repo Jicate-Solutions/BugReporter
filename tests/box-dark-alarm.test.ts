@@ -185,6 +185,23 @@ describe('runEngineWatch, one box dark', () => {
     expect(state.value.dark_boxes).toEqual(['Biometric']);
   });
 
+  it('sends no email for a nearly used account, while learner-safety and box-dark emails still go', async () => {
+    const state = { value: { last_reminder_date: '2026-10-24' } as Record<string, unknown> };
+    const r = await runEngineWatch(
+      fakeAdmin(
+        {
+          ...quietFirstBox(),
+          ai_accounts: [{ label: 'director', five_hour_util: 0, seven_day_util: 0.99, alerted_at: null }],
+          ai_safety_alerts: [{ id: 'a1', organization_id: null, created_at: ago(60_000) }]
+        },
+        state
+      ),
+      'https://tower.test'
+    );
+    expect(r.sent).toEqual(['safety:1', 'box-dark:Biometric']);
+    expect(mails.some((m) => m.subject.includes('used'))).toBe(false);
+  });
+
   it('sends nothing and keeps no outage when no one is set to receive alerts', async () => {
     delete process.env.AI_ALERT_EMAIL;
     const state = { value: {} as Record<string, unknown> };
